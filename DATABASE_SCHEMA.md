@@ -1,0 +1,134 @@
+# Esquema de Base de Datos — MotoPark Pro (Multisede)
+
+Este modelo está diseñado para funcionar de forma idéntica tanto en **modo local / offline-first (PWA)** como sincronizado con **Google Sheets + Google Apps Script** (ID de hoja configurado: `1GJjE_d8HEdC614dHzpgW8wmAUTseoSl-9PYO-bqFm5uv9PC43-Xa3UYD`).
+
+## Diagrama Entidad-Relación
+
+```mermaid
+erDiagram
+    SEDES ||--|{ PISOS : "tiene"
+    SEDES ||--|{ TURNOS : "opera"
+    SEDES ||--|{ TICKETS : "registra"
+    SEDES ||--|{ GASTOS : "asume"
+    PISOS ||--|{ TICKETS : "ubica"
+    USUARIOS ||--|{ TURNOS : "abre/cierra"
+    USUARIOS ||--|{ TICKETS : "ingresa/cobra"
+    USUARIOS ||--|{ GASTOS : "reporta"
+    TURNOS ||--|{ TICKETS : "asocia entrada/salida"
+    TURNOS ||--|{ GASTOS : "descuenta de efectivo"
+    TURNOS ||--|{ PAGOS_MENSUALIDAD : "recauda"
+    MENSUALIDADES ||--|{ PAGOS_MENSUALIDAD : "historial renovaciones"
+```
+
+## Tablas / Colecciones (Hojas en Google Sheets)
+
+### 1. `sedes`
+| Columna | Tipo | Descripción |
+|---|---|---|
+| `id` | `string` (PK) | Identificador único (`sede-1`, `sede-2`) |
+| `nombre` | `string` | Nombre de la sede |
+| `direccion` | `string` | Dirección física (se imprime en el tiquete) |
+| `telefono` | `string` | Teléfono de contacto |
+| `activa` | `boolean` | Estado operativo |
+
+### 2. `pisos`
+| Columna | Tipo | Descripción |
+|---|---|---|
+| `id` | `string` (PK) | Identificador único (`s1-p1`, `s1-p2`, `s2-p1`, `s2-p2`) |
+| `sede_id` | `string` (FK) | Referencia a `sedes.id` |
+| `numero` | `number` | `1` o `2` |
+| `nombre` | `string` | `Piso 1` / `Piso 2` |
+| `capacidad` | `number` | Cupo máximo independiente por piso |
+
+### 3. `usuarios`
+| Columna | Tipo | Descripción |
+|---|---|---|
+| `id` | `string` (PK) | Identificador único |
+| `nombre` | `string` | Nombre completo del empleado o dueño |
+| `rol` | `enum` | `OPERADOR` \| `ADMIN` |
+| `pin` | `string(4)` | PIN personal único de 4 dígitos (para operadores) |
+| `usuario_admin` | `string?` | Usuario para acceso administrativo |
+| `password_admin` | `string?` | Contraseña para acceso administrativo |
+| `activo` | `boolean` | Habilitado para operar |
+| `creado_en` | `ISO8601` | Fecha de creación |
+
+### 4. `turnos`
+| Columna | Tipo | Descripción |
+|---|---|---|
+| `id` | `string` (PK) | Identificador único de turno |
+| `usuario_id` | `string` (FK) | Operador responsable |
+| `sede_id` | `string` (FK) | Sede donde abrió caja |
+| `tipo_turno` | `enum` | `MAÑANA` \| `TARDE` \| `TRASNOCHO` |
+| `dia_semana` | `number` | `0` (Dom) a `6` (Sáb) — clave para auditoría comparativa |
+| `fecha_inicio` | `ISO8601` | Apertura de caja |
+| `fecha_cierre` | `ISO8601?` | Cierre de caja |
+| `estado` | `enum` | `ABIERTO` \| `CERRADO` |
+| `total_ingresos_motos` | `number` | Cantidad de motos ingresadas |
+| `total_salidas_motos` | `number` | Cantidad de motos liquidadas |
+| `total_efectivo` | `number` | Recaudo bruto en efectivo (tickets + mensualidades) |
+| `total_transferencia` | `number` | Recaudo en transferencia (tickets + mensualidades) |
+| `total_gastos` | `number` | Suma de gastos de caja menor |
+| `efectivo_neto_entregar` | `number` | `total_efectivo - total_gastos` |
+| `observaciones_cierre` | `string` | Novedades al cerrar turno |
+
+### 5. `tickets`
+| Columna | Tipo | Descripción |
+|---|---|---|
+| `id` | `string` (PK) | ID único codificado en el QR |
+| `consecutivo` | `string` | Consecutivo legible (`S1-000125`) |
+| `sede_id` | `string` (FK) | Sede del ingreso |
+| `piso_id` | `string` (FK) | Piso asignado |
+| `placa` | `string` | Placa en mayúsculas (`ABC12D`) |
+| `fecha_entrada` | `ISO8601` | Timestamp exacto de entrada |
+| `fecha_salida` | `ISO8601?` | Timestamp exacto de salida |
+| `turno_entrada_id` | `string` (FK) | Turno que registró el ingreso |
+| `usuario_entrada_id` | `string` (FK) | Operador que registró el ingreso |
+| `turno_salida_id` | `string?` (FK) | Turno que cobró la salida |
+| `usuario_salida_id` | `string?` (FK) | Operador que cobró la salida |
+| `cantidad_cascos` | `0 \| 1 \| 2` | Número de cascos dejados |
+| `foto_cascos_url` | `string?` | Foto de evidencia (Base64 local / URL Drive en GAS) |
+| `cascos_entregados` | `boolean` | Confirmación obligatoria en salida |
+| `es_mensualidad` | `boolean` | `true` si tenía mensualidad vigente |
+| `dias_cobrados` | `number` | Días calendario o bloques de 24h (tarifa plana `$3.800`) |
+| `valor_cobrado` | `number` | `$0` si mensualidad, sino `3800 * dias_cobrados` |
+| `metodo_pago` | `enum?` | `EFECTIVO` \| `TRANSFERENCIA` \| `MENSUALIDAD` |
+| `estado` | `enum` | `ACTIVO` \| `FINALIZADO` \| `ANULADO` |
+
+### 6. `mensualidades`
+| Columna | Tipo | Descripción |
+|---|---|---|
+| `id` | `string` (PK) | Identificador único |
+| `placa` | `string` (UNIQUE) | Placa del vehículo |
+| `nombre_cliente` | `string` | Propietario |
+| `telefono_cliente` | `string` | Teléfono WhatsApp |
+| `sede_id` | `string` | Sede principal o `AMBAS` |
+| `fecha_inicio` | `ISO8601` | Inicio de vigencia |
+| `fecha_vencimiento` | `ISO8601` | Fin de vigencia (+30 días) |
+| `valor_pagado` | `number` | `$50.000` COP |
+| `metodo_pago` | `enum` | `EFECTIVO` \| `TRANSFERENCIA` |
+
+### 7. `pagos_mensualidad`
+| Columna | Tipo | Descripción |
+|---|---|---|
+| `id` | `string` (PK) | Identificador único |
+| `mensualidad_id` | `string` (FK) | Mensualidad asociada |
+| `placa` | `string` | Placa |
+| `valor` | `number` | `$50.000` COP |
+| `metodo_pago` | `enum` | `EFECTIVO` \| `TRANSFERENCIA` |
+| `turno_id` | `string` (FK) | Turno que recibió el pago |
+| `sede_id` | `string` (FK) | Sede donde se pagó |
+| `usuario_id` | `string` (FK) | Operador que cobró |
+| `fecha` | `ISO8601` | Fecha del pago |
+
+### 8. `gastos`
+| Columna | Tipo | Descripción |
+|---|---|---|
+| `id` | `string` (PK) | Identificador único |
+| `turno_id` | `string` (FK) | Turno activo |
+| `sede_id` | `string` (FK) | Sede |
+| `usuario_id` | `string` (FK) | Operador que registró el gasto |
+| `concepto` | `string` | Descripción breve del gasto |
+| `valor` | `number` | Valor en COP (descuenta del efectivo) |
+| `observacion` | `string` | Detalle adicional |
+| `foto_recibo_url` | `string` | Foto obligatoria del recibo/factura |
+| `fecha` | `ISO8601` | Timestamp |

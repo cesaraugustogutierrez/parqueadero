@@ -1,0 +1,19 @@
+{
+  "name": "MotoPark Pro - Parqueadero Multisede",
+  "short_name": "MotoPark Pro",
+  "description": "PWA Mobile-First para gestión operativa, POS Bluetooth y auditoría de parqueaderos de motos",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#020617",
+  "theme_color": "#0f172a",
+  "orientation": "portrait",
+  "lang": "es-CO",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
