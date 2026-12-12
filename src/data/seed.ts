@@ -699,9 +699,10 @@ export function createSeedDatabase(): ParkingDatabase {
       'sede-2': 2004,
     },
     gasConfig: {
-      webAppUrl: '',
+      webAppUrl:
+        'https://script.google.com/macros/s/AKfycbx1rPTgYpw91uthGF156xRkYLLWiw0oO_XerRamzbt6ApPRxBEN-hkCgNOe4MTEus7x8Q/exec',
       spreadsheetId: SPREADSHEET_ID_DEFAULT,
-      autoSync: false,
+      autoSync: true,
       lastSyncAt: null,
     },
   };
