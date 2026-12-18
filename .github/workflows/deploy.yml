@@ -1,4 +1,4 @@
-name: Deploy MotoPark Pro PWA to GitHub Pages
+name: Deploy PARKITY PWA to GitHub Pages
 
 on:
   push:

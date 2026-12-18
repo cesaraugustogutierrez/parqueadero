@@ -1,4 +1,4 @@
-const CACHE_NAME = 'motopark-pro-v1';
+const CACHE_NAME = 'parkity-v2';
 const STATIC_ASSETS = ['/', '/index.html', '/manifest.webmanifest', '/icon.svg'];
 
 self.addEventListener('install', (event) => {

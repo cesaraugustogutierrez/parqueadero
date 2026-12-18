@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Building2, Delete, KeyRound, ShieldCheck, Sunrise, Sunset, Moon, Bike, Lock } from 'lucide-react';
 import type { Sede, ShiftType, Usuario } from '../types/parking';
+import { isUserAllowedInSede, normalizeRestrictions } from '../utils/scheduler';
 
 interface LoginScreenProps {
   usuarios: Usuario[];
@@ -92,7 +93,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             <Bike className="w-9 h-9 text-emerald-400" />
           </div>
           <h1 className="text-2xl font-black tracking-tight text-white">
-            MotoPark <span className="text-emerald-400">Pro</span>
+            PARK<span className="text-emerald-400">ITY</span>
           </h1>
           <p className="text-xs text-slate-400 mt-1">
             Control Multisede · Tarifa Plana $3.800 · POS Bluetooth
@@ -255,21 +256,44 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   1. Selecciona tu Sede
                 </label>
                 <div className="grid grid-cols-1 gap-2">
-                  {sedes.map((sede) => (
-                    <button
-                      key={sede.id}
-                      type="button"
-                      onClick={() => setSelectedSedeId(sede.id)}
-                      className={`p-3.5 rounded-2xl border-2 text-left transition active:scale-[0.99] ${
-                        selectedSedeId === sede.id
-                          ? 'border-emerald-400 bg-emerald-500/15 text-white'
-                          : 'border-slate-800 bg-slate-950 text-slate-300'
-                      }`}
-                    >
-                      <div className="font-bold text-base">{sede.nombre}</div>
-                      <div className="text-xs text-slate-400">{sede.direccion}</div>
-                    </button>
-                  ))}
+                  {sedes
+                    .filter((s) => s.activa)
+                    .map((sede) => {
+                      const allowed = isUserAllowedInSede(matchedOperator, sede.id);
+                      const rest = normalizeRestrictions(matchedOperator.restricciones_horario);
+                      return (
+                        <button
+                          key={sede.id}
+                          type="button"
+                          onClick={() => setSelectedSedeId(sede.id)}
+                          className={`p-3.5 rounded-2xl border-2 text-left transition active:scale-[0.99] ${
+                            selectedSedeId === sede.id
+                              ? 'border-emerald-400 bg-emerald-500/15 text-white'
+                              : 'border-slate-800 bg-slate-950 text-slate-300'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-base">{sede.nombre}</span>
+                            <span
+                              className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
+                                rest.modalidad_sede === 'ROTATIVO'
+                                  ? 'bg-amber-500/20 text-amber-300'
+                                  : allowed
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : 'bg-slate-800 text-slate-400'
+                              }`}
+                            >
+                              {rest.modalidad_sede === 'ROTATIVO'
+                                ? 'Rotativo'
+                                : allowed
+                                ? 'Sede fija'
+                                : 'Otra sede'}
+                            </span>
+                          </div>
+                          <div className="text-xs text-slate-400">{sede.direccion}</div>
+                        </button>
+                      );
+                    })}
                 </div>
               </div>
 

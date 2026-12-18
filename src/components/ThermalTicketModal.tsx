@@ -103,7 +103,7 @@ export const ThermalTicketModal: React.FC<ThermalTicketModalProps> = ({
             }`}
           >
             <div className="text-center border-b border-dashed border-slate-400 pb-2">
-              <div className="font-black text-base tracking-tight">MOTOPARK PRO</div>
+              <div className="font-black text-base tracking-tight">PARKITY</div>
               <div className="font-bold">{sede.nombre}</div>
               <div className="text-[10px]">{sede.direccion}</div>
               <div className="text-[10px]">Tel: {sede.telefono}</div>

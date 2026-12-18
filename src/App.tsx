@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { AdminDashboard } from './components/AdminDashboard';
 import { LoginScreen } from './components/LoginScreen';
 import { OperatorDashboard } from './components/OperatorDashboard';
-import { useParkingStore } from './store/useParkingStore';
+import { sortNiveles, useParkingStore } from './store/useParkingStore';
 import type { ShiftType, Usuario } from './types/parking';
 
 interface ActiveSession {
@@ -23,6 +23,14 @@ export function App() {
     registerExpense,
     closeShift,
     upsertEmployee,
+    updateEmployeeRestrictions,
+    updateScheduleConfig,
+    saveMonthlySchedule,
+    saveAllMonthlySchedules,
+    upsertSede,
+    addLevelToSede,
+    updateLevel,
+    deleteLevel,
     deleteMensualidad,
     updateGasConfig,
     bulkSyncToGas,
@@ -85,6 +93,14 @@ export function App() {
         db={db}
         syncStatus={syncStatus}
         onUpsertEmployee={upsertEmployee}
+        onUpdateEmployeeRestrictions={updateEmployeeRestrictions}
+        onUpdateScheduleConfig={updateScheduleConfig}
+        onSaveMonthlySchedule={saveMonthlySchedule}
+        onSaveAllMonthlySchedules={saveAllMonthlySchedules}
+        onUpsertSede={upsertSede}
+        onAddLevel={addLevelToSede}
+        onUpdateLevel={updateLevel}
+        onDeleteLevel={deleteLevel}
         onRenewMensualidad={renewOrCreateMensualidad}
         onDeleteMensualidad={deleteMensualidad}
         onUpdateGasConfig={updateGasConfig}
@@ -106,7 +122,7 @@ export function App() {
     );
   }
 
-  const sedePisos = db.pisos.filter((p) => p.sede_id === currentSede.id);
+  const sedePisos = sortNiveles(db.pisos.filter((p) => p.sede_id === currentSede.id));
 
   return (
     <OperatorDashboard

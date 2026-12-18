@@ -4,11 +4,16 @@ export type PaymentMethod = 'EFECTIVO' | 'TRANSFERENCIA';
 export type TicketPaymentMethod = PaymentMethod | 'MENSUALIDAD';
 export type TicketStatus = 'ACTIVO' | 'FINALIZADO' | 'ANULADO';
 export type PrinterWidth = '58mm' | '80mm';
+export type TipoSangre = 'O+' | 'O-' | 'A+' | 'A-' | 'B+' | 'B-' | 'AB+' | 'AB-';
+export type ShiftSlotCode = 'A' | 'B' | 'C';
+export type ModoHorario = 'HORARIO_FIJO' | '24_HORAS';
+export type TipoNivel = 'PISO' | 'SOTANO';
+export type ModalidadSede = 'SEDE_FIJA' | 'ROTATIVO';
 
 export const TARIFA_DIA_COP = 3800;
 export const TARIFA_MENSUALIDAD_COP = 50000;
 export const VIGENCIA_MENSUALIDAD_DIAS = 30;
-export const SPREADSHEET_ID_DEFAULT = '1GJjE_d8HEdC614dHzpgW8wmAUTseoSl-9PYO-bqFm5uv9PC43-Xa3UYD';
+export const SPREADSHEET_ID_DEFAULT = '1DZZFVlA_nCvy_d5xpBwR8I4BkcmiwwrVz6AmgjgYfxY';
 
 export interface Sede {
   id: string;
@@ -21,9 +26,21 @@ export interface Sede {
 export interface Piso {
   id: string;
   sede_id: string;
-  numero: 1 | 2;
-  nombre: string;
+  tipo: TipoNivel;
+  codigo: string; // 'P1', 'P2', 'P3', 'S1', 'S2'...
+  numero: number; // 1, 2, 3...
+  nombre: string; // 'Piso 1', 'Sótano 1 (S1)', etc.
   capacidad: number;
+}
+
+export interface ColaboradorRestricciones {
+  turnos_permitidos: ShiftSlotCode[]; // vacío = todos
+  dias_no_disponibles: number[]; // 0 = Domingo ... 6 = Sábado
+  max_turnos_semana: number;
+  modalidad_sede: ModalidadSede;
+  sede_principal_id?: string;
+  sedes_permitidas: string[]; // vacío = todas (para ROTATIVO)
+  roles_habilitados: string[]; // vacío = cualquiera
 }
 
 export interface Usuario {
@@ -35,6 +52,18 @@ export interface Usuario {
   password_admin?: string;
   activo: boolean;
   creado_en: string;
+  cedula?: string;
+  telefono?: string;
+  direccion?: string;
+  tipo_sangre?: TipoSangre | '';
+  contacto_emergencia_nombre?: string;
+  contacto_emergencia_parentesco?: string;
+  contacto_emergencia_telefono?: string;
+  eps?: string;
+  fecha_ingreso?: string;
+  cargo?: string;
+  observaciones?: string;
+  restricciones_horario?: ColaboradorRestricciones;
 }
 
 export interface Turno {
@@ -120,6 +149,77 @@ export interface GasConfig {
   lastSyncAt: string | null;
 }
 
+export interface TurnoPlantilla {
+  codigo: ShiftSlotCode;
+  nombre: string;
+  hora_inicio: string;
+  hora_fin: string;
+  activo: boolean;
+  cantidad_personal: number;
+  roles_requeridos: string[];
+}
+
+export interface ConfiguracionHorarioSede {
+  sede_id: string;
+  modo: ModoHorario;
+  hora_apertura: string;
+  hora_cierre: string;
+  dias_operacion: number[];
+  turnos: TurnoPlantilla[];
+  catalogo_roles: string[];
+  evitar_doble_turno_mismo_dia: boolean;
+  evitar_noche_a_manana: boolean;
+  equilibrar_fines_de_semana: boolean;
+}
+
+export interface AsignacionPuesto {
+  puesto_index: number;
+  rol_requerido: string;
+  usuario_id: string | null;
+  usuario_nombre: string | null;
+  conflicto?: string;
+}
+
+export interface AsignacionTurnoDia {
+  turno_codigo: ShiftSlotCode;
+  turno_nombre: string;
+  hora_inicio: string;
+  hora_fin: string;
+  puestos: AsignacionPuesto[];
+}
+
+export interface DiaProgramacion {
+  fecha: string; // YYYY-MM-DD
+  dia_mes: number;
+  dia_semana: number;
+  abierto: boolean;
+  turnos: AsignacionTurnoDia[];
+}
+
+export interface ResumenColaboradorMes {
+  usuario_id: string;
+  nombre: string;
+  total_turnos: number;
+  turnos_otras_sedes: number;
+  por_turno: Record<ShiftSlotCode, number>;
+  fines_de_semana: number;
+  dias_libres: number;
+}
+
+export interface ProgramacionMensual {
+  id: string;
+  sede_id: string;
+  anio: number;
+  mes: number; // 1..12
+  creado_en: string;
+  modo: ModoHorario;
+  dias: DiaProgramacion[];
+  resumen: ResumenColaboradorMes[];
+  total_puestos: number;
+  puestos_cubiertos: number;
+  alertas: string[];
+}
+
 export interface ParkingDatabase {
   sedes: Sede[];
   pisos: Piso[];
@@ -131,6 +231,8 @@ export interface ParkingDatabase {
   gastos: Gasto[];
   consecutivos: Record<string, number>;
   gasConfig: GasConfig;
+  horarios_config: ConfiguracionHorarioSede[];
+  programaciones_mensuales: ProgramacionMensual[];
 }
 
 export interface MensualidadCheckResult {

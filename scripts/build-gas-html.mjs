@@ -24,7 +24,7 @@ const html = `<!doctype html>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <meta name="theme-color" content="#0f172a" />
-    <title>MotoPark Pro | Parqueadero de Motos Multisede</title>
+    <title>PARKITY | Parqueadero de Motos Multisede</title>
     <style>${cssContent}</style>
   </head>
   <body class="bg-slate-950 text-slate-100 antialiased selection:bg-emerald-500/30">

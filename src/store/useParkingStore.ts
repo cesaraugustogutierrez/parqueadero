@@ -1,36 +1,173 @@
 import { useCallback, useEffect, useState } from 'react';
 import { createSeedDatabase } from '../data/seed';
 import {
+  SPREADSHEET_ID_DEFAULT,
   TARIFA_MENSUALIDAD_COP,
   VIGENCIA_MENSUALIDAD_DIAS,
+  type ColaboradorRestricciones,
+  type ConfiguracionHorarioSede,
   type GasConfig,
   type Gasto,
   type Mensualidad,
   type PagoMensualidad,
   type ParkingDatabase,
   type PaymentMethod,
+  type Piso,
+  type ProgramacionMensual,
+  type Sede,
   type ShiftType,
   type Ticket,
+  type TipoNivel,
+  type TipoSangre,
   type Turno,
   type Usuario,
 } from '../types/parking';
 import { calculateExitCharge, checkMensualidadStatus, generateId, normalizePlaca } from '../utils/formatters';
+import { createDefaultScheduleConfig, normalizeRestrictions } from '../utils/scheduler';
 
-const STORAGE_KEY = 'motopark_pro_db_v1';
+const STORAGE_KEY = 'parkity_db_v1';
+const LEGACY_STORAGE_KEY = 'motopark_pro_db_v1';
+const OLD_SCRIPT_ID_AS_SHEET = '1GJjE_d8HEdC614dHzpgW8wmAUTseoSl-9PYO-bqFm5uv9PC43-Xa3UYD';
+
+export interface UpsertEmployeeInput {
+  id?: string;
+  nombre: string;
+  pin: string;
+  activo: boolean;
+  cedula?: string;
+  telefono?: string;
+  direccion?: string;
+  tipo_sangre?: TipoSangre | '';
+  contacto_emergencia_nombre?: string;
+  contacto_emergencia_parentesco?: string;
+  contacto_emergencia_telefono?: string;
+  eps?: string;
+  fecha_ingreso?: string;
+  cargo?: string;
+  observaciones?: string;
+  restricciones_horario?: ColaboradorRestricciones;
+}
+
+function serializeUsuarioForGas(u: Usuario) {
+  return {
+    ...u,
+    restricciones_json: u.restricciones_horario ? JSON.stringify(u.restricciones_horario) : '',
+  };
+}
+
+function serializeHorarioForGas(h: ConfiguracionHorarioSede) {
+  return {
+    sede_id: h.sede_id,
+    modo: h.modo,
+    hora_apertura: h.hora_apertura,
+    hora_cierre: h.hora_cierre,
+    config_json: JSON.stringify(h),
+    actualizado_en: new Date().toISOString(),
+  };
+}
+
+function serializeProgramacionForGas(p: ProgramacionMensual) {
+  return {
+    id: p.id,
+    sede_id: p.sede_id,
+    anio: p.anio,
+    mes: p.mes,
+    modo: p.modo,
+    puestos_cubiertos: p.puestos_cubiertos,
+    total_puestos: p.total_puestos,
+    programacion_json: JSON.stringify(p),
+    creado_en: p.creado_en,
+  };
+}
+
+export interface UpsertSedeInput {
+  id?: string;
+  nombre: string;
+  direccion: string;
+  telefono: string;
+  activa: boolean;
+  capacidadInicial?: number;
+}
+
+export function sortNiveles(niveles: Piso[]): Piso[] {
+  return [...niveles].sort((a, b) => {
+    const tipoA = a.tipo || 'PISO';
+    const tipoB = b.tipo || 'PISO';
+    if (tipoA !== tipoB) return tipoA === 'PISO' ? -1 : 1;
+    return a.numero - b.numero;
+  });
+}
+
+function normalizeDatabase(parsed: Partial<ParkingDatabase>, seed: ParkingDatabase): ParkingDatabase {
+  const spreadsheetId =
+    !parsed.gasConfig?.spreadsheetId || parsed.gasConfig.spreadsheetId === OLD_SCRIPT_ID_AS_SHEET
+      ? SPREADSHEET_ID_DEFAULT
+      : parsed.gasConfig.spreadsheetId;
+
+  const sedes =
+    Array.isArray(parsed.sedes) && parsed.sedes.length > 0 ? parsed.sedes : seed.sedes;
+
+  const pisos: Piso[] = (
+    Array.isArray(parsed.pisos) && parsed.pisos.length > 0 ? parsed.pisos : seed.pisos
+  ).map((p) => {
+    const tipo: TipoNivel = p.tipo === 'SOTANO' ? 'SOTANO' : 'PISO';
+    const numero = Number(p.numero) || 1;
+    const codigo = p.codigo || `${tipo === 'SOTANO' ? 'S' : 'P'}${numero}`;
+    return {
+      ...p,
+      tipo,
+      numero,
+      codigo,
+      nombre: p.nombre || (tipo === 'SOTANO' ? `Sótano ${numero} (${codigo})` : `Piso ${numero}`),
+    };
+  });
+
+  const usuarios: Usuario[] = (
+    Array.isArray(parsed.usuarios) && parsed.usuarios.length > 0 ? parsed.usuarios : seed.usuarios
+  ).map((u) => {
+    if (u.rol !== 'OPERADOR') return u;
+    return {
+      ...u,
+      restricciones_horario: normalizeRestrictions(u.restricciones_horario, sedes[0]?.id),
+    };
+  });
+
+  return {
+    ...seed,
+    ...parsed,
+    sedes,
+    pisos,
+    usuarios,
+    gasConfig: {
+      ...seed.gasConfig,
+      ...(parsed.gasConfig || {}),
+      spreadsheetId,
+    },
+    horarios_config:
+      Array.isArray(parsed.horarios_config) && parsed.horarios_config.length > 0
+        ? parsed.horarios_config
+        : seed.horarios_config,
+    programaciones_mensuales: Array.isArray(parsed.programaciones_mensuales)
+      ? parsed.programaciones_mensuales
+      : [],
+  };
+}
 
 function loadDatabase(): ParkingDatabase {
+  const seed = createSeedDatabase();
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as ParkingDatabase;
+      const parsed = JSON.parse(raw) as Partial<ParkingDatabase>;
       if (parsed && Array.isArray(parsed.sedes) && Array.isArray(parsed.usuarios)) {
-        return parsed;
+        const normalized = normalizeDatabase(parsed, seed);
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
+        return normalized;
       }
     }
   } catch {
     // fallback to seed
   }
-  const seed = createSeedDatabase();
   localStorage.setItem(STORAGE_KEY, JSON.stringify(seed));
   return seed;
 }
@@ -144,7 +281,8 @@ export function useParkingStore() {
       const esMensualidad = mCheck.status === 'ACTIVA' || mCheck.status === 'POR_VENCER';
 
       const nextNum = (db.consecutivos[params.sedeId] || 1000) + 1;
-      const prefix = params.sedeId === 'sede-1' ? 'S1' : 'S2';
+      const sedeIdx = db.sedes.findIndex((s) => s.id === params.sedeId);
+      const prefix = `S${sedeIdx >= 0 ? sedeIdx + 1 : 1}`;
       const consecutivo = `${prefix}-${String(nextNum).padStart(6, '0')}`;
 
       const newTicket: Ticket = {
@@ -183,7 +321,7 @@ export function useParkingStore() {
       void pushToGas('tickets', newTicket, db.gasConfig);
       return { ok: true, ticket: newTicket };
     },
-    [db.tickets, db.pisos, db.mensualidades, db.consecutivos, db.gasConfig, pushToGas]
+    [db.tickets, db.pisos, db.sedes, db.mensualidades, db.consecutivos, db.gasConfig, pushToGas]
   );
 
   // Registrar salida de moto
@@ -406,10 +544,10 @@ export function useParkingStore() {
     [db.gasConfig, pushToGas]
   );
 
-  // CRUD Empleados (Admin)
+  // CRUD Empleados / Colaboradores (Admin)
   const upsertEmployee = useCallback(
-    (emp: { id?: string; nombre: string; pin: string; activo: boolean }): { ok: boolean; error?: string } => {
-      if (!emp.nombre.trim()) return { ok: false, error: 'Ingresa el nombre del empleado.' };
+    (emp: UpsertEmployeeInput): { ok: boolean; error?: string } => {
+      if (!emp.nombre.trim()) return { ok: false, error: 'Ingresa el nombre del colaborador.' };
       if (!/^\d{4}$/.test(emp.pin)) return { ok: false, error: 'El PIN debe ser de exactamente 4 dígitos numéricos.' };
 
       const duplicate = db.usuarios.find(
@@ -419,28 +557,293 @@ export function useParkingStore() {
         return { ok: false, error: `El PIN ${emp.pin} ya está asignado a ${duplicate.nombre}.` };
       }
 
+      const profileFields = {
+        nombre: emp.nombre.trim(),
+        pin: emp.pin,
+        activo: emp.activo,
+        cedula: emp.cedula?.trim() || '',
+        telefono: emp.telefono?.trim() || '',
+        direccion: emp.direccion?.trim() || '',
+        tipo_sangre: (emp.tipo_sangre || '') as TipoSangre | '',
+        contacto_emergencia_nombre: emp.contacto_emergencia_nombre?.trim() || '',
+        contacto_emergencia_parentesco: emp.contacto_emergencia_parentesco?.trim() || '',
+        contacto_emergencia_telefono: emp.contacto_emergencia_telefono?.trim() || '',
+        eps: emp.eps?.trim() || '',
+        fecha_ingreso: emp.fecha_ingreso || '',
+        cargo: emp.cargo?.trim() || '',
+        observaciones: emp.observaciones?.trim() || '',
+      };
+
       if (emp.id) {
-        setDb((prev) => ({
-          ...prev,
-          usuarios: prev.usuarios.map((u) =>
-            u.id === emp.id ? { ...u, nombre: emp.nombre.trim(), pin: emp.pin, activo: emp.activo } : u
-          ),
-        }));
+        const existing = db.usuarios.find((u) => u.id === emp.id);
+        if (existing) {
+          const updatedUser: Usuario = {
+            ...existing,
+            ...profileFields,
+            restricciones_horario: emp.restricciones_horario ?? existing.restricciones_horario,
+          };
+          setDb((prev) => ({
+            ...prev,
+            usuarios: prev.usuarios.map((u) => (u.id === emp.id ? updatedUser : u)),
+          }));
+          void pushToGas('usuarios', serializeUsuarioForGas(updatedUser), db.gasConfig);
+        }
       } else {
         const nuevo: Usuario = {
           id: generateId('usr-op'),
-          nombre: emp.nombre.trim(),
           rol: 'OPERADOR',
-          pin: emp.pin,
-          activo: emp.activo,
           creado_en: new Date().toISOString(),
+          ...profileFields,
+          restricciones_horario: emp.restricciones_horario,
         };
         setDb((prev) => ({ ...prev, usuarios: [...prev.usuarios, nuevo] }));
-        void pushToGas('usuarios', nuevo, db.gasConfig);
+        void pushToGas('usuarios', serializeUsuarioForGas(nuevo), db.gasConfig);
       }
       return { ok: true };
     },
     [db.usuarios, db.gasConfig, pushToGas]
+  );
+
+  // Actualizar condiciones/restricciones de horario de un colaborador
+  const updateEmployeeRestrictions = useCallback(
+    (usuarioId: string, restricciones: ColaboradorRestricciones) => {
+      const existing = db.usuarios.find((u) => u.id === usuarioId);
+      if (!existing) return;
+      const updatedUser: Usuario = { ...existing, restricciones_horario: restricciones };
+      setDb((prev) => ({
+        ...prev,
+        usuarios: prev.usuarios.map((u) => (u.id === usuarioId ? updatedUser : u)),
+      }));
+      void pushToGas('usuarios', serializeUsuarioForGas(updatedUser), db.gasConfig);
+    },
+    [db.usuarios, db.gasConfig, pushToGas]
+  );
+
+  // Guardar configuración de horario y roles de una sede
+  const updateScheduleConfig = useCallback(
+    (config: ConfiguracionHorarioSede) => {
+      setDb((prev) => {
+        const exists = prev.horarios_config.some((h) => h.sede_id === config.sede_id);
+        return {
+          ...prev,
+          horarios_config: exists
+            ? prev.horarios_config.map((h) => (h.sede_id === config.sede_id ? config : h))
+            : [...prev.horarios_config, config],
+        };
+      });
+      void pushToGas('horarios_config', serializeHorarioForGas(config), db.gasConfig);
+    },
+    [db.gasConfig, pushToGas]
+  );
+
+  // Guardar o actualizar programación mensual generada/editada
+  const saveMonthlySchedule = useCallback(
+    (prog: ProgramacionMensual) => {
+      setDb((prev) => {
+        const exists = prev.programaciones_mensuales.some(
+          (p) => p.sede_id === prog.sede_id && p.anio === prog.anio && p.mes === prog.mes
+        );
+        return {
+          ...prev,
+          programaciones_mensuales: exists
+            ? prev.programaciones_mensuales.map((p) =>
+                p.sede_id === prog.sede_id && p.anio === prog.anio && p.mes === prog.mes ? prog : p
+              )
+            : [prog, ...prev.programaciones_mensuales],
+        };
+      });
+      void pushToGas('programacion_mensual', serializeProgramacionForGas(prog), db.gasConfig);
+    },
+    [db.gasConfig, pushToGas]
+  );
+
+  // Guardar lote de programaciones mensuales (ej. al programar todas las sedes)
+  const saveAllMonthlySchedules = useCallback(
+    (progs: ProgramacionMensual[]) => {
+      setDb((prev) => {
+        const nextList = [...prev.programaciones_mensuales];
+        progs.forEach((prog) => {
+          const idx = nextList.findIndex(
+            (p) => p.sede_id === prog.sede_id && p.anio === prog.anio && p.mes === prog.mes
+          );
+          if (idx >= 0) {
+            nextList[idx] = prog;
+          } else {
+            nextList.unshift(prog);
+          }
+        });
+        return { ...prev, programaciones_mensuales: nextList };
+      });
+      progs.forEach((prog) => {
+        void pushToGas('programacion_mensual', serializeProgramacionForGas(prog), db.gasConfig);
+      });
+    },
+    [db.gasConfig, pushToGas]
+  );
+
+  // CRUD Sedes, Pisos y Sótanos
+  const upsertSede = useCallback(
+    (input: UpsertSedeInput): { ok: boolean; error?: string; sede?: Sede } => {
+      if (!input.nombre.trim()) {
+        return { ok: false, error: 'Ingresa el nombre de la sede.' };
+      }
+
+      if (input.id) {
+        const existing = db.sedes.find((s) => s.id === input.id);
+        if (!existing) {
+          return { ok: false, error: 'Sede no encontrada.' };
+        }
+        const updatedSede: Sede = {
+          ...existing,
+          nombre: input.nombre.trim(),
+          direccion: input.direccion.trim(),
+          telefono: input.telefono.trim(),
+          activa: input.activa,
+        };
+        setDb((prev) => ({
+          ...prev,
+          sedes: prev.sedes.map((s) => (s.id === input.id ? updatedSede : s)),
+        }));
+        void pushToGas('sedes', updatedSede, db.gasConfig);
+        return { ok: true, sede: updatedSede };
+      }
+
+      const sedeNum = db.sedes.length + 1;
+      const candidateId = `sede-${sedeNum}`;
+      const sedeId = db.sedes.some((s) => s.id === candidateId)
+        ? generateId('sede')
+        : candidateId;
+
+      const nuevaSede: Sede = {
+        id: sedeId,
+        nombre: input.nombre.trim(),
+        direccion: input.direccion.trim(),
+        telefono: input.telefono.trim(),
+        activa: input.activa,
+      };
+
+      const capInicial = Math.max(1, Math.round(input.capacidadInicial || 50));
+      const primerPiso: Piso = {
+        id: generateId('lvl'),
+        sede_id: sedeId,
+        tipo: 'PISO',
+        codigo: 'P1',
+        numero: 1,
+        nombre: 'Piso 1',
+        capacidad: capInicial,
+      };
+
+      const horarioInicial = createDefaultScheduleConfig(sedeId, 'HORARIO_FIJO');
+
+      setDb((prev) => ({
+        ...prev,
+        sedes: [...prev.sedes, nuevaSede],
+        pisos: [...prev.pisos, primerPiso],
+        horarios_config: [...prev.horarios_config, horarioInicial],
+        consecutivos: {
+          ...prev.consecutivos,
+          [sedeId]: sedeNum * 1000,
+        },
+      }));
+
+      void pushToGas('sedes', nuevaSede, db.gasConfig);
+      void pushToGas('pisos', primerPiso, db.gasConfig);
+      void pushToGas('horarios_config', serializeHorarioForGas(horarioInicial), db.gasConfig);
+      return { ok: true, sede: nuevaSede };
+    },
+    [db.sedes, db.gasConfig, pushToGas]
+  );
+
+  const addLevelToSede = useCallback(
+    (sedeId: string, tipo: TipoNivel, capacidad = 40): { ok: boolean; error?: string; nivel?: Piso } => {
+      const sede = db.sedes.find((s) => s.id === sedeId);
+      if (!sede) return { ok: false, error: 'Sede no encontrada.' };
+
+      const existingSameType = db.pisos.filter(
+        (p) => p.sede_id === sedeId && (p.tipo || 'PISO') === tipo
+      );
+      const nextNum =
+        existingSameType.reduce((max, p) => Math.max(max, p.numero), 0) + 1;
+      const codigo = `${tipo === 'SOTANO' ? 'S' : 'P'}${nextNum}`;
+      const nombre =
+        tipo === 'SOTANO' ? `Sótano ${nextNum} (${codigo})` : `Piso ${nextNum}`;
+
+      const nuevoNivel: Piso = {
+        id: generateId('lvl'),
+        sede_id: sedeId,
+        tipo,
+        codigo,
+        numero: nextNum,
+        nombre,
+        capacidad: Math.max(1, Math.round(capacidad || 40)),
+      };
+
+      setDb((prev) => ({
+        ...prev,
+        pisos: [...prev.pisos, nuevoNivel],
+      }));
+      void pushToGas('pisos', nuevoNivel, db.gasConfig);
+      return { ok: true, nivel: nuevoNivel };
+    },
+    [db.sedes, db.pisos, db.gasConfig, pushToGas]
+  );
+
+  const updateLevel = useCallback(
+    (nivelId: string, updates: { nombre?: string; capacidad?: number }): { ok: boolean; error?: string } => {
+      const target = db.pisos.find((p) => p.id === nivelId);
+      if (!target) return { ok: false, error: 'Nivel no encontrado.' };
+
+      const nextCap =
+        updates.capacidad !== undefined
+          ? Math.round(updates.capacidad)
+          : target.capacidad;
+      if (!Number.isFinite(nextCap) || nextCap < 1) {
+        return { ok: false, error: 'La capacidad mínima debe ser 1 cupo.' };
+      }
+
+      const updatedNivel: Piso = {
+        ...target,
+        nombre: updates.nombre !== undefined ? updates.nombre.trim() || target.nombre : target.nombre,
+        capacidad: nextCap,
+      };
+
+      setDb((prev) => ({
+        ...prev,
+        pisos: prev.pisos.map((p) => (p.id === nivelId ? updatedNivel : p)),
+      }));
+      void pushToGas('pisos', updatedNivel, db.gasConfig);
+      return { ok: true };
+    },
+    [db.pisos, db.gasConfig, pushToGas]
+  );
+
+  const deleteLevel = useCallback(
+    (nivelId: string): { ok: boolean; error?: string } => {
+      const target = db.pisos.find((p) => p.id === nivelId);
+      if (!target) return { ok: false, error: 'Nivel no encontrado.' };
+
+      const sameSedeCount = db.pisos.filter((p) => p.sede_id === target.sede_id).length;
+      if (sameSedeCount <= 1) {
+        return { ok: false, error: 'La sede debe tener al menos 1 piso o sótano.' };
+      }
+
+      const activeMotos = db.tickets.filter(
+        (t) => t.estado === 'ACTIVO' && t.piso_id === nivelId
+      ).length;
+      if (activeMotos > 0) {
+        return {
+          ok: false,
+          error: `No se puede eliminar "${target.nombre}" porque tiene ${activeMotos} moto(s) parqueada(s) adentro.`,
+        };
+      }
+
+      setDb((prev) => ({
+        ...prev,
+        pisos: prev.pisos.filter((p) => p.id !== nivelId),
+      }));
+      return { ok: true };
+    },
+    [db.pisos, db.tickets]
   );
 
   const deleteMensualidad = useCallback((id: string) => {
@@ -472,12 +875,14 @@ export function useParkingStore() {
           data: {
             sedes: db.sedes,
             pisos: db.pisos,
-            usuarios: db.usuarios,
+            usuarios: db.usuarios.map(serializeUsuarioForGas),
             turnos: db.turnos,
             tickets: db.tickets,
             mensualidades: db.mensualidades,
             pagos_mensualidad: db.pagos_mensualidad,
             gastos: db.gastos,
+            horarios_config: db.horarios_config.map(serializeHorarioForGas),
+            programacion_mensual: db.programaciones_mensuales.map(serializeProgramacionForGas),
           },
         }),
       });
@@ -512,6 +917,14 @@ export function useParkingStore() {
     registerExpense,
     closeShift,
     upsertEmployee,
+    updateEmployeeRestrictions,
+    updateScheduleConfig,
+    saveMonthlySchedule,
+    saveAllMonthlySchedules,
+    upsertSede,
+    addLevelToSede,
+    updateLevel,
+    deleteLevel,
     deleteMensualidad,
     updateGasConfig,
     bulkSyncToGas,

@@ -1,6 +1,6 @@
-# Esquema de Base de Datos — MotoPark Pro (Multisede)
+# Esquema de Base de Datos — PARKITY (Multisede)
 
-Este modelo está diseñado para funcionar de forma idéntica tanto en **modo local / offline-first (PWA)** como sincronizado con **Google Sheets + Google Apps Script** (ID de hoja configurado: `1GJjE_d8HEdC614dHzpgW8wmAUTseoSl-9PYO-bqFm5uv9PC43-Xa3UYD`).
+Este modelo está diseñado para funcionar de forma idéntica tanto en **modo local / offline-first (PWA)** como sincronizado con **Google Sheets + Google Apps Script** (ID de hoja configurado: `1DZZFVlA_nCvy_d5xpBwR8I4BkcmiwwrVz6AmgjgYfxY`).
 
 ## Diagrama Entidad-Relación
 
@@ -31,14 +31,16 @@ erDiagram
 | `telefono` | `string` | Teléfono de contacto |
 | `activa` | `boolean` | Estado operativo |
 
-### 2. `pisos`
+### 2. `pisos` (Pisos y Sótanos)
 | Columna | Tipo | Descripción |
 |---|---|---|
-| `id` | `string` (PK) | Identificador único (`s1-p1`, `s1-p2`, `s2-p1`, `s2-p2`) |
+| `id` | `string` (PK) | Identificador único (`s1-p1`, `lvl-...`) |
 | `sede_id` | `string` (FK) | Referencia a `sedes.id` |
-| `numero` | `number` | `1` o `2` |
-| `nombre` | `string` | `Piso 1` / `Piso 2` |
-| `capacidad` | `number` | Cupo máximo independiente por piso |
+| `tipo` | `enum` | `PISO` \| `SOTANO` |
+| `codigo` | `string` | Código corto (`P1`, `P2`, `S1`, `S2`, ...) |
+| `numero` | `number` | `1`, `2`, `3`... |
+| `nombre` | `string` | `Piso 1`, `Sótano 1 (S1)`, etc. |
+| `capacidad` | `number` | Cupo máximo independiente por nivel |
 
 ### 3. `usuarios`
 | Columna | Tipo | Descripción |
@@ -51,6 +53,18 @@ erDiagram
 | `password_admin` | `string?` | Contraseña para acceso administrativo |
 | `activo` | `boolean` | Habilitado para operar |
 | `creado_en` | `ISO8601` | Fecha de creación |
+| `cedula` | `string?` | Cédula / Documento de identidad |
+| `telefono` | `string?` | Teléfono personal |
+| `direccion` | `string?` | Dirección de residencia |
+| `tipo_sangre` | `enum?` | `O+`, `O-`, `A+`, `A-`, `B+`, `B-`, `AB+`, `AB-` |
+| `contacto_emergencia_nombre` | `string?` | Nombre de contacto en caso de emergencia |
+| `contacto_emergencia_parentesco` | `string?` | Parentesco del contacto |
+| `contacto_emergencia_telefono` | `string?` | Teléfono de emergencia |
+| `eps` | `string?` | EPS afiliada |
+| `fecha_ingreso` | `string?` | Fecha de ingreso (`YYYY-MM-DD`) |
+| `cargo` | `string?` | Cargo principal |
+| `observaciones` | `string?` | Notas adicionales |
+| `restricciones_json` | `JSON?` | Restricciones de turnos, días bloqueados, roles y máximo semanal |
 
 ### 4. `turnos`
 | Columna | Tipo | Descripción |
@@ -132,3 +146,26 @@ erDiagram
 | `observacion` | `string` | Detalle adicional |
 | `foto_recibo_url` | `string` | Foto obligatoria del recibo/factura |
 | `fecha` | `ISO8601` | Timestamp |
+
+### 9. `horarios_config`
+| Columna | Tipo | Descripción |
+|---|---|---|
+| `sede_id` | `string` (PK) | Sede configurada |
+| `modo` | `enum` | `HORARIO_FIJO` \| `24_HORAS` |
+| `hora_apertura` | `string` | Hora de apertura (`HH:MM`) |
+| `hora_cierre` | `string` | Hora de cierre (`HH:MM`) |
+| `config_json` | `JSON` | Turnos A/B/C, puestos, roles requeridos y reglas del generador |
+| `actualizado_en` | `ISO8601` | Última actualización |
+
+### 10. `programacion_mensual`
+| Columna | Tipo | Descripción |
+|---|---|---|
+| `id` | `string` (PK) | Identificador único de la malla |
+| `sede_id` | `string` (FK) | Sede programada |
+| `anio` | `number` | Año (`YYYY`) |
+| `mes` | `number` | Mes (`1` a `12`) |
+| `modo` | `enum` | `HORARIO_FIJO` \| `24_HORAS` |
+| `puestos_cubiertos` | `number` | Puestos cubiertos en el mes |
+| `total_puestos` | `number` | Total de puestos requeridos en el mes |
+| `programacion_json` | `JSON` | Días, turnos, puestos y resumen por colaborador |
+| `creado_en` | `ISO8601` | Fecha de generación/edición |

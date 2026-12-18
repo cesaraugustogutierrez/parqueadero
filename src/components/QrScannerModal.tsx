@@ -16,7 +16,7 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
 }) => {
   const [cameraError, setCameraError] = useState<string>('');
   const scannerRef = useRef<Html5Qrcode | null>(null);
-  const regionId = 'motopark-qr-reader';
+  const regionId = 'parkity-qr-reader';
 
   useEffect(() => {
     let mounted = true;

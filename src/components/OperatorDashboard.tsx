@@ -524,16 +524,17 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
               </div>
             </div>
 
-            {/* Selector Rápido de Piso */}
+            {/* Selector Rápido de Piso / Sótano */}
             <div className="bg-slate-900 border border-slate-800 rounded-3xl p-4">
               <label className="block text-xs font-bold uppercase tracking-wider text-slate-400 mb-2.5">
-                Ubicación (Piso)
+                Ubicación (Piso / Sótano)
               </label>
-              <div className="grid grid-cols-2 gap-3">
+              <div className={`grid gap-3 ${pisos.length <= 1 ? 'grid-cols-1' : 'grid-cols-2'}`}>
                 {pisos.map((piso) => {
                   const used = pisoOccupancy[piso.id] || 0;
                   const pct = Math.round((used / piso.capacidad) * 100);
                   const active = selectedPisoId === piso.id;
+                  const isSotano = piso.tipo === 'SOTANO';
                   return (
                     <button
                       key={piso.id}
@@ -545,8 +546,21 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                           : 'border-slate-800 bg-slate-950'
                       }`}
                     >
-                      <div className="flex items-center justify-between mb-1">
-                        <span className="text-lg font-black text-white">{piso.nombre}</span>
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`px-2 py-0.5 rounded-lg font-mono text-xs font-black ${
+                              isSotano
+                                ? 'bg-amber-500/20 text-amber-300'
+                                : 'bg-emerald-500/20 text-emerald-300'
+                            }`}
+                          >
+                            {piso.codigo || `P${piso.numero}`}
+                          </span>
+                          <span className="text-base sm:text-lg font-black text-white">
+                            {piso.nombre}
+                          </span>
+                        </div>
                         <span
                           className={`text-xs font-bold px-2 py-0.5 rounded-full ${
                             pct >= 90

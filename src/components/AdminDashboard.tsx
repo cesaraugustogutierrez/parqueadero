@@ -3,18 +3,24 @@ import {
   AlertTriangle,
   BarChart3,
   Building2,
+  CalendarDays,
   Camera,
   CheckCircle2,
   Clock,
   CloudUpload,
   CreditCard,
+  Droplets,
   Edit3,
   HardHat,
+  HeartHandshake,
   LogOut,
+  MapPin,
+  Phone,
   Plus,
   Receipt,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldAlert,
   TrendingUp,
   Users,
@@ -33,12 +39,33 @@ import {
 import {
   TARIFA_DIA_COP,
   TARIFA_MENSUALIDAD_COP,
+  type ColaboradorRestricciones,
+  type ConfiguracionHorarioSede,
   type GasConfig,
+  type ModalidadSede,
   type ParkingDatabase,
   type PaymentMethod,
+  type Piso,
+  type ProgramacionMensual,
+  type Sede,
   type ShiftType,
+  type TipoNivel,
+  type TipoSangre,
   type Usuario,
 } from '../types/parking';
+import {
+  sortNiveles,
+  type UpsertEmployeeInput,
+  type UpsertSedeInput,
+} from '../store/useParkingStore';
+import {
+  DEFAULT_ROLES_CATALOG,
+  getDefaultRestrictions,
+  normalizeRestrictions,
+  TIPOS_SANGRE,
+} from '../utils/scheduler';
+import { ScheduleManager } from './ScheduleManager';
+import { SedesManager } from './SedesManager';
 import {
   checkMensualidadStatus,
   DIAS_SEMANA,
@@ -48,18 +75,39 @@ import {
   normalizePlaca,
 } from '../utils/formatters';
 
-type AdminTab = 'DASHBOARD' | 'AUDITORIA' | 'EMPLEADOS' | 'MENSUALIDADES' | 'FOTOS' | 'CONFIG';
+type AdminTab =
+  | 'DASHBOARD'
+  | 'AUDITORIA'
+  | 'SEDES'
+  | 'EMPLEADOS'
+  | 'HORARIOS'
+  | 'MENSUALIDADES'
+  | 'FOTOS'
+  | 'CONFIG';
 
 interface AdminDashboardProps {
   admin: Usuario;
   db: ParkingDatabase;
   syncStatus: 'IDLE' | 'SYNCING' | 'OK' | 'ERROR';
-  onUpsertEmployee: (emp: {
-    id?: string;
-    nombre: string;
-    pin: string;
-    activo: boolean;
-  }) => { ok: boolean; error?: string };
+  onUpsertEmployee: (emp: UpsertEmployeeInput) => { ok: boolean; error?: string };
+  onUpdateEmployeeRestrictions: (
+    usuarioId: string,
+    restricciones: ColaboradorRestricciones
+  ) => void;
+  onUpdateScheduleConfig: (config: ConfiguracionHorarioSede) => void;
+  onSaveMonthlySchedule: (prog: ProgramacionMensual) => void;
+  onSaveAllMonthlySchedules: (progs: ProgramacionMensual[]) => void;
+  onUpsertSede: (input: UpsertSedeInput) => { ok: boolean; error?: string; sede?: Sede };
+  onAddLevel: (
+    sedeId: string,
+    tipo: TipoNivel,
+    capacidad?: number
+  ) => { ok: boolean; error?: string; nivel?: Piso };
+  onUpdateLevel: (
+    nivelId: string,
+    updates: { nombre?: string; capacidad?: number }
+  ) => { ok: boolean; error?: string };
+  onDeleteLevel: (nivelId: string) => { ok: boolean; error?: string };
   onRenewMensualidad: (params: {
     placa: string;
     nombreCliente: string;
@@ -81,6 +129,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   db,
   syncStatus,
   onUpsertEmployee,
+  onUpdateEmployeeRestrictions,
+  onUpdateScheduleConfig,
+  onSaveMonthlySchedule,
+  onSaveAllMonthlySchedules,
+  onUpsertSede,
+  onAddLevel,
+  onUpdateLevel,
+  onDeleteLevel,
   onRenewMensualidad,
   onDeleteMensualidad,
   onUpdateGasConfig,
@@ -96,11 +152,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [auditDay, setAuditDay] = useState<number | 'ALL'>(5); // Por defecto Viernes para ver el comparativo inmediato
   const [auditShift, setAuditShift] = useState<ShiftType | 'ALL'>('MAÑANA');
 
-  // CRUD Empleados state
+  // CRUD Colaboradores state
   const [empId, setEmpId] = useState<string | undefined>(undefined);
   const [empNombre, setEmpNombre] = useState('');
   const [empPin, setEmpPin] = useState('');
   const [empActivo, setEmpActivo] = useState(true);
+  const [empCedula, setEmpCedula] = useState('');
+  const [empTelefono, setEmpTelefono] = useState('');
+  const [empDireccion, setEmpDireccion] = useState('');
+  const [empTipoSangre, setEmpTipoSangre] = useState<TipoSangre | ''>('');
+  const [empEmergNombre, setEmpEmergNombre] = useState('');
+  const [empEmergParentesco, setEmpEmergParentesco] = useState('');
+  const [empEmergTel, setEmpEmergTel] = useState('');
+  const [empEps, setEmpEps] = useState('');
+  const [empFechaIngreso, setEmpFechaIngreso] = useState('');
+  const [empCargo, setEmpCargo] = useState('');
+  const [empObservaciones, setEmpObservaciones] = useState('');
+  const [empRolesHab, setEmpRolesHab] = useState<string[]>([]);
+  const [empModalidadSede, setEmpModalidadSede] = useState<ModalidadSede>('SEDE_FIJA');
+  const [empSedePrincipal, setEmpSedePrincipal] = useState<string>(db.sedes[0]?.id || 'sede-1');
+  const [empSedesRotativas, setEmpSedesRotativas] = useState<string[]>([]);
+  const [empRestriccionesBase, setEmpRestriccionesBase] = useState<ColaboradorRestricciones>(
+    getDefaultRestrictions(db.sedes[0]?.id || 'sede-1')
+  );
+  const [empSearch, setEmpSearch] = useState('');
   const [empError, setEmpError] = useState('');
 
   // Mensualidades form state
@@ -305,34 +380,113 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return items.sort((a, b) => new Date(b.fecha).getTime() - new Date(a.fecha).getTime());
   }, [filteredTickets, filteredGastos, db.usuarios, db.sedes, photoType]);
 
-  // Handlers CRUD Empleados
+  // Handlers CRUD Colaboradores
+  const resetEmployeeForm = () => {
+    const defaultSedeId = db.sedes[0]?.id || 'sede-1';
+    setEmpId(undefined);
+    setEmpNombre('');
+    setEmpPin('');
+    setEmpActivo(true);
+    setEmpCedula('');
+    setEmpTelefono('');
+    setEmpDireccion('');
+    setEmpTipoSangre('');
+    setEmpEmergNombre('');
+    setEmpEmergParentesco('');
+    setEmpEmergTel('');
+    setEmpEps('');
+    setEmpFechaIngreso('');
+    setEmpCargo('');
+    setEmpObservaciones('');
+    setEmpRolesHab([]);
+    setEmpModalidadSede('SEDE_FIJA');
+    setEmpSedePrincipal(defaultSedeId);
+    setEmpSedesRotativas([]);
+    setEmpRestriccionesBase(getDefaultRestrictions(defaultSedeId));
+    setEmpError('');
+  };
+
   const handleSaveEmployee = (e: React.FormEvent) => {
     e.preventDefault();
     setEmpError('');
+    const sedePrincipalFinal =
+      empModalidadSede === 'SEDE_FIJA' ? empSedePrincipal || db.sedes[0]?.id || 'sede-1' : '';
+    const sedesPermitidasFinal =
+      empModalidadSede === 'SEDE_FIJA'
+        ? [sedePrincipalFinal]
+        : empSedesRotativas;
+
     const res = onUpsertEmployee({
       id: empId,
       nombre: empNombre,
       pin: empPin,
       activo: empActivo,
+      cedula: empCedula,
+      telefono: empTelefono,
+      direccion: empDireccion,
+      tipo_sangre: empTipoSangre,
+      contacto_emergencia_nombre: empEmergNombre,
+      contacto_emergencia_parentesco: empEmergParentesco,
+      contacto_emergencia_telefono: empEmergTel,
+      eps: empEps,
+      fecha_ingreso: empFechaIngreso,
+      cargo: empCargo,
+      observaciones: empObservaciones,
+      restricciones_horario: {
+        ...empRestriccionesBase,
+        modalidad_sede: empModalidadSede,
+        sede_principal_id: sedePrincipalFinal,
+        sedes_permitidas: sedesPermitidasFinal,
+        roles_habilitados: empRolesHab,
+      },
     });
     if (!res.ok) {
-      setEmpError(res.error || 'Error guardando empleado.');
+      setEmpError(res.error || 'Error guardando colaborador.');
       return;
     }
-    notify(empId ? 'Empleado actualizado correctamente.' : 'Nuevo operador creado.');
-    setEmpId(undefined);
-    setEmpNombre('');
-    setEmpPin('');
-    setEmpActivo(true);
+    notify(empId ? 'Colaborador actualizado correctamente.' : 'Nuevo colaborador creado.');
+    resetEmployeeForm();
   };
 
   const handleEditEmployee = (u: Usuario) => {
+    const defaultSedeId = db.sedes[0]?.id || 'sede-1';
+    const rest = normalizeRestrictions(u.restricciones_horario, defaultSedeId);
     setEmpId(u.id);
     setEmpNombre(u.nombre);
     setEmpPin(u.pin || '');
     setEmpActivo(u.activo);
+    setEmpCedula(u.cedula || '');
+    setEmpTelefono(u.telefono || '');
+    setEmpDireccion(u.direccion || '');
+    setEmpTipoSangre(u.tipo_sangre || '');
+    setEmpEmergNombre(u.contacto_emergencia_nombre || '');
+    setEmpEmergParentesco(u.contacto_emergencia_parentesco || '');
+    setEmpEmergTel(u.contacto_emergencia_telefono || '');
+    setEmpEps(u.eps || '');
+    setEmpFechaIngreso(u.fecha_ingreso || '');
+    setEmpCargo(u.cargo || '');
+    setEmpObservaciones(u.observaciones || '');
+    setEmpRolesHab(rest.roles_habilitados || []);
+    setEmpModalidadSede(rest.modalidad_sede);
+    setEmpSedePrincipal(rest.sede_principal_id || rest.sedes_permitidas[0] || defaultSedeId);
+    setEmpSedesRotativas(rest.modalidad_sede === 'ROTATIVO' ? rest.sedes_permitidas : []);
+    setEmpRestriccionesBase(rest);
     setEmpError('');
   };
+
+  const filteredOperadores = useMemo(() => {
+    const q = empSearch.trim().toLowerCase();
+    return db.usuarios
+      .filter((u) => u.rol === 'OPERADOR')
+      .filter((u) => {
+        if (!q) return true;
+        return (
+          u.nombre.toLowerCase().includes(q) ||
+          (u.cedula || '').toLowerCase().includes(q) ||
+          (u.cargo || '').toLowerCase().includes(q)
+        );
+      });
+  }, [db.usuarios, empSearch]);
 
   const handleSaveMensualidad = (e: React.FormEvent) => {
     e.preventDefault();
@@ -367,7 +521,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 ADMIN
               </span>
               <h1 className="text-base sm:text-lg font-black text-white">
-                MotoPark Pro · Panel del Dueño
+                PARKITY · Panel del Dueño
               </h1>
             </div>
             <p className="text-xs text-slate-400">{admin.nombre}</p>
@@ -375,33 +529,39 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           <div className="flex items-center gap-2 flex-wrap">
             {/* Filtro Global Superior */}
-            <div className="inline-flex bg-slate-950 p-1 rounded-xl border border-slate-800">
-              <button
-                type="button"
-                onClick={() => setSedeFilter('ALL')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${
-                  sedeFilter === 'ALL'
-                    ? 'bg-sky-500 text-slate-950'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                Consolidado
-              </button>
-              {db.sedes.map((s) => (
+            {db.sedes.length > 1 ? (
+              <div className="inline-flex bg-slate-950 p-1 rounded-xl border border-slate-800 overflow-x-auto max-w-full">
                 <button
-                  key={s.id}
                   type="button"
-                  onClick={() => setSedeFilter(s.id)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${
-                    sedeFilter === s.id
+                  onClick={() => setSedeFilter('ALL')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition ${
+                    sedeFilter === 'ALL'
                       ? 'bg-sky-500 text-slate-950'
                       : 'text-slate-400 hover:text-white'
                   }`}
                 >
-                  {s.nombre.split(' - ')[0]}
+                  Consolidado ({db.sedes.length})
                 </button>
-              ))}
-            </div>
+                {db.sedes.map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => setSedeFilter(s.id)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition ${
+                      sedeFilter === s.id
+                        ? 'bg-sky-500 text-slate-950'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {s.nombre.split(' - ')[0]}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <span className="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs font-bold text-emerald-300">
+                {db.sedes[0]?.nombre || 'Sede 1'}
+              </span>
+            )}
 
             <button
               type="button"
@@ -419,7 +579,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           {[
             { id: 'DASHBOARD' as AdminTab, label: 'KPIs & Ocupación', icon: TrendingUp },
             { id: 'AUDITORIA' as AdminTab, label: 'Auditoría Anti-Fraude', icon: ShieldAlert },
-            { id: 'EMPLEADOS' as AdminTab, label: 'Empleados (PIN)', icon: Users },
+            { id: 'SEDES' as AdminTab, label: 'Sedes y Pisos', icon: Building2 },
+            { id: 'EMPLEADOS' as AdminTab, label: 'Colaboradores', icon: Users },
+            { id: 'HORARIOS' as AdminTab, label: 'Horarios y Turnos', icon: CalendarDays },
             { id: 'MENSUALIDADES' as AdminTab, label: 'Mensualidades', icon: CreditCard },
             { id: 'FOTOS' as AdminTab, label: 'Evidencias Foto', icon: Camera },
             { id: 'CONFIG' as AdminTab, label: 'Google Sheets', icon: CloudUpload },
@@ -510,7 +672,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {filteredSedes.map((sede) => {
-                  const sedePisos = db.pisos.filter((p) => p.sede_id === sede.id);
+                  const sedePisos = sortNiveles(db.pisos.filter((p) => p.sede_id === sede.id));
                   const totalCap = sedePisos.reduce((a, p) => a + p.capacidad, 0);
                   const totalUsed = db.tickets.filter(
                     (t) => t.estado === 'ACTIVO' && t.sede_id === sede.id
@@ -540,10 +702,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             (t) => t.estado === 'ACTIVO' && t.piso_id === piso.id
                           ).length;
                           const pct = Math.round((used / piso.capacidad) * 100);
+                          const isSotano = piso.tipo === 'SOTANO';
                           return (
                             <div key={piso.id}>
                               <div className="flex justify-between text-xs mb-1">
-                                <span className="font-bold text-slate-200">{piso.nombre}</span>
+                                <span className="font-bold text-slate-200 flex items-center gap-1.5">
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-black ${
+                                      isSotano
+                                        ? 'bg-amber-500/20 text-amber-300'
+                                        : 'bg-emerald-500/20 text-emerald-300'
+                                    }`}
+                                  >
+                                    {piso.codigo || `P${piso.numero}`}
+                                  </span>
+                                  {piso.nombre}
+                                </span>
                                 <span className="font-mono font-bold text-slate-300">
                                   {used}/{piso.capacidad} ({pct}%)
                                 </span>
@@ -762,55 +936,338 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         )}
 
-        {/* ==================== TAB: CRUD EMPLEADOS (PIN) ==================== */}
+        {/* ==================== TAB: CRUD COLABORADORES (FICHA COMPLETA) ==================== */}
         {tab === 'EMPLEADOS' && (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+          <div className="grid grid-cols-1 lg:grid-cols-5 gap-5">
             <form
               onSubmit={handleSaveEmployee}
-              className="bg-slate-900 border border-slate-800 rounded-3xl p-5 space-y-4 h-fit"
+              className="lg:col-span-2 bg-slate-900 border border-slate-800 rounded-3xl p-5 space-y-4 h-fit"
             >
-              <h2 className="font-black text-base text-white flex items-center gap-2">
-                <Plus className="w-5 h-5 text-emerald-400" />
-                {empId ? 'Editar Operador' : 'Nuevo Operador'}
-              </h2>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-400 mb-1">
-                  Nombre Completo
-                </label>
-                <input
-                  type="text"
-                  value={empNombre}
-                  onChange={(e) => setEmpNombre(e.target.value)}
-                  placeholder="Ej. Juan Pérez"
-                  className="w-full px-3.5 py-3 rounded-xl bg-slate-950 border border-slate-700 text-white text-sm font-semibold"
-                />
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-black text-base text-white flex items-center gap-2">
+                  <Plus className="w-5 h-5 text-emerald-400" />
+                  {empId ? 'Editar Colaborador' : 'Nuevo Colaborador'}
+                </h2>
+                {empId && (
+                  <button
+                    type="button"
+                    onClick={resetEmployeeForm}
+                    className="text-xs font-bold text-slate-400 hover:text-white"
+                  >
+                    + Nuevo
+                  </button>
+                )}
               </div>
 
-              <div>
-                <label className="block text-xs font-bold text-slate-400 mb-1">
-                  PIN Personal (4 dígitos)
-                </label>
-                <input
-                  type="text"
-                  maxLength={4}
-                  inputMode="numeric"
-                  value={empPin}
-                  onChange={(e) => setEmpPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                  placeholder="5555"
-                  className="w-full px-3.5 py-3 rounded-xl bg-slate-950 border border-slate-700 text-emerald-400 font-mono text-xl font-black tracking-widest"
-                />
+              {/* Datos principales */}
+              <div className="space-y-3">
+                <div className="text-[11px] font-black uppercase tracking-wider text-sky-400">
+                  Datos de Identificación y Acceso
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-400 mb-1">
+                    Nombre Completo *
+                  </label>
+                  <input
+                    type="text"
+                    value={empNombre}
+                    onChange={(e) => setEmpNombre(e.target.value)}
+                    placeholder="Ej. Juan Pérez"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-sm font-semibold"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-400 mb-1">
+                      Cédula / Documento
+                    </label>
+                    <input
+                      type="text"
+                      value={empCedula}
+                      onChange={(e) => setEmpCedula(e.target.value)}
+                      placeholder="1014235890"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs font-semibold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-400 mb-1">
+                      Teléfono Personal
+                    </label>
+                    <input
+                      type="tel"
+                      value={empTelefono}
+                      onChange={(e) => setEmpTelefono(e.target.value)}
+                      placeholder="310 000 0000"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs font-semibold"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-400 mb-1">
+                      PIN (4 dígitos) *
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={4}
+                      inputMode="numeric"
+                      value={empPin}
+                      onChange={(e) => setEmpPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                      placeholder="5555"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-emerald-400 font-mono text-lg font-black tracking-widest"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-400 mb-1">
+                      Cargo Principal
+                    </label>
+                    <input
+                      type="text"
+                      value={empCargo}
+                      onChange={(e) => setEmpCargo(e.target.value)}
+                      placeholder="Cajero / Aparcador"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs font-semibold"
+                    />
+                  </div>
+                </div>
               </div>
 
-              <label className="flex items-center gap-2.5 text-sm text-slate-200 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={empActivo}
-                  onChange={(e) => setEmpActivo(e.target.checked)}
-                  className="w-4 h-4 accent-emerald-500"
-                />
-                Usuario activo (puede abrir turno)
-              </label>
+              {/* Datos médicos y emergencia */}
+              <div className="space-y-3 pt-3 border-t border-slate-800">
+                <div className="text-[11px] font-black uppercase tracking-wider text-rose-400">
+                  Salud y Contacto de Emergencia
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-400 mb-1">
+                      Tipo de Sangre (RH)
+                    </label>
+                    <select
+                      value={empTipoSangre}
+                      onChange={(e) => setEmpTipoSangre(e.target.value as TipoSangre | '')}
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs font-bold"
+                    >
+                      <option value="">Seleccionar...</option>
+                      {TIPOS_SANGRE.map((rh) => (
+                        <option key={rh} value={rh}>
+                          {rh}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-400 mb-1">EPS</label>
+                    <input
+                      type="text"
+                      value={empEps}
+                      onChange={(e) => setEmpEps(e.target.value)}
+                      placeholder="Sura / Sanitas / Nueva EPS"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-400 mb-1">
+                    En caso de emergencia llamar a
+                  </label>
+                  <input
+                    type="text"
+                    value={empEmergNombre}
+                    onChange={(e) => setEmpEmergNombre(e.target.value)}
+                    placeholder="Nombre del contacto de emergencia"
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-400 mb-1">
+                      Parentesco
+                    </label>
+                    <input
+                      type="text"
+                      value={empEmergParentesco}
+                      onChange={(e) => setEmpEmergParentesco(e.target.value)}
+                      placeholder="Madre / Esposa / Hermano"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-400 mb-1">
+                      Tel. Emergencia
+                    </label>
+                    <input
+                      type="tel"
+                      value={empEmergTel}
+                      onChange={(e) => setEmpEmergTel(e.target.value)}
+                      placeholder="300 000 0000"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Residencia, ingreso y roles */}
+              <div className="space-y-3 pt-3 border-t border-slate-800">
+                <div className="text-[11px] font-black uppercase tracking-wider text-emerald-400">
+                  Residencia, Roles y Observaciones
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="col-span-2">
+                    <label className="block text-xs font-bold text-slate-400 mb-1">
+                      Dirección de Residencia
+                    </label>
+                    <input
+                      type="text"
+                      value={empDireccion}
+                      onChange={(e) => setEmpDireccion(e.target.value)}
+                      placeholder="Cra / Calle / Barrio"
+                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-400 mb-1">
+                      Ingreso
+                    </label>
+                    <input
+                      type="date"
+                      value={empFechaIngreso}
+                      onChange={(e) => setEmpFechaIngreso(e.target.value)}
+                      className="w-full px-2 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white text-[11px]"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-400 mb-1.5">
+                    Asignación de Sede (Fijo vs Rotativo)
+                  </label>
+                  <div className="grid grid-cols-2 gap-2 mb-2">
+                    <button
+                      type="button"
+                      onClick={() => setEmpModalidadSede('SEDE_FIJA')}
+                      className={`py-2 px-2.5 rounded-xl text-xs font-black border transition ${
+                        empModalidadSede === 'SEDE_FIJA'
+                          ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300'
+                          : 'bg-slate-950 border-slate-800 text-slate-400'
+                      }`}
+                    >
+                      Sede Fija
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEmpModalidadSede('ROTATIVO')}
+                      className={`py-2 px-2.5 rounded-xl text-xs font-black border transition ${
+                        empModalidadSede === 'ROTATIVO'
+                          ? 'bg-amber-500/20 border-amber-400 text-amber-300'
+                          : 'bg-slate-950 border-slate-800 text-slate-400'
+                      }`}
+                    >
+                      Rotativo (Varias sedes)
+                    </button>
+                  </div>
+
+                  {empModalidadSede === 'SEDE_FIJA' ? (
+                    <select
+                      value={empSedePrincipal}
+                      onChange={(e) => setEmpSedePrincipal(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs font-bold"
+                    >
+                      {db.sedes.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          Fijo en: {s.nombre}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5 space-y-1.5">
+                      <div className="text-[11px] text-slate-400">
+                        Sedes donde rota (sin marcar = todas las sedes):
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {db.sedes.map((s) => {
+                          const checked = empSedesRotativas.includes(s.id);
+                          return (
+                            <button
+                              key={s.id}
+                              type="button"
+                              onClick={() =>
+                                setEmpSedesRotativas((prev) =>
+                                  prev.includes(s.id)
+                                    ? prev.filter((x) => x !== s.id)
+                                    : [...prev, s.id]
+                                )
+                              }
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+                                checked
+                                  ? 'bg-amber-500/20 border-amber-400 text-amber-300'
+                                  : 'bg-slate-900 border-slate-700 text-slate-400'
+                              }`}
+                            >
+                              {s.nombre.split(' - ')[0]}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-400 mb-1.5">
+                    Roles operativos habilitados (para cuadrar horarios)
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {DEFAULT_ROLES_CATALOG.map((role) => {
+                      const active = empRolesHab.includes(role);
+                      return (
+                        <button
+                          key={role}
+                          type="button"
+                          onClick={() =>
+                            setEmpRolesHab((prev) =>
+                              prev.includes(role) ? prev.filter((r) => r !== role) : [...prev, role]
+                            )
+                          }
+                          className={`px-2.5 py-1 rounded-xl text-[11px] font-bold border transition ${
+                            active
+                              ? 'bg-sky-500/20 border-sky-400 text-sky-300'
+                              : 'bg-slate-950 border-slate-800 text-slate-400'
+                          }`}
+                        >
+                          {role}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-400 mb-1">
+                    Observaciones
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={empObservaciones}
+                    onChange={(e) => setEmpObservaciones(e.target.value)}
+                    placeholder="Notas médicas, alergias, disponibilidad..."
+                    className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs"
+                  />
+                </div>
+
+                <label className="flex items-center gap-2.5 text-xs font-semibold text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={empActivo}
+                    onChange={(e) => setEmpActivo(e.target.checked)}
+                    className="w-4 h-4 accent-emerald-500"
+                  />
+                  Colaborador activo (puede abrir turno y ser programado)
+                </label>
+              </div>
 
               {empError && (
                 <div className="text-xs font-semibold text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-xl p-2.5">
@@ -823,17 +1280,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   type="submit"
                   className="flex-1 py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs"
                 >
-                  {empId ? 'Actualizar' : 'Crear Operador'}
+                  {empId ? 'Guardar Cambios' : 'Crear Colaborador'}
                 </button>
                 {empId && (
                   <button
                     type="button"
-                    onClick={() => {
-                      setEmpId(undefined);
-                      setEmpNombre('');
-                      setEmpPin('');
-                      setEmpActivo(true);
-                    }}
+                    onClick={resetEmployeeForm}
                     className="px-3 py-3 rounded-xl bg-slate-800 text-slate-300 font-bold text-xs"
                   >
                     Cancelar
@@ -842,50 +1294,183 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             </form>
 
-            <div className="md:col-span-2 bg-slate-900 border border-slate-800 rounded-3xl p-5">
-              <h2 className="font-black text-base text-white mb-4">
-                Operadores Registrados ({db.usuarios.filter((u) => u.rol === 'OPERADOR').length})
-              </h2>
-              <div className="space-y-2.5">
-                {db.usuarios
-                  .filter((u) => u.rol === 'OPERADOR')
-                  .map((op) => (
+            <div className="lg:col-span-3 bg-slate-900 border border-slate-800 rounded-3xl p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <h2 className="font-black text-base text-white">
+                  Colaboradores Registrados ({db.usuarios.filter((u) => u.rol === 'OPERADOR').length})
+                </h2>
+                <div className="relative w-full sm:w-64">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={empSearch}
+                    onChange={(e) => setEmpSearch(e.target.value)}
+                    placeholder="Buscar por nombre o cédula..."
+                    className="w-full pl-8 pr-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-3">
+                {filteredOperadores.map((op) => {
+                  const rest = normalizeRestrictions(op.restricciones_horario, db.sedes[0]?.id);
+                  const sedeBadge =
+                    rest.modalidad_sede === 'SEDE_FIJA'
+                      ? `Fijo · ${
+                          db.sedes
+                            .find((s) => s.id === (rest.sede_principal_id || rest.sedes_permitidas[0]))
+                            ?.nombre.split(' - ')[0] || 'Sede 1'
+                        }`
+                      : rest.sedes_permitidas.length === 0
+                      ? 'Rotativo (Todas)'
+                      : `Rotativo (${rest.sedes_permitidas
+                          .map((id) => db.sedes.find((s) => s.id === id)?.nombre.split(' - ')[0] || id)
+                          .join(', ')})`;
+                  return (
                     <div
                       key={op.id}
-                      className="bg-slate-950 border border-slate-800 rounded-2xl p-3.5 flex items-center justify-between gap-3"
+                      className="bg-slate-950 border border-slate-800 rounded-2xl p-4 space-y-2.5"
                     >
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <span className="font-bold text-white">{op.nombre}</span>
-                          <span
-                            className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
-                              op.activo
-                                ? 'bg-emerald-500/20 text-emerald-300'
-                                : 'bg-slate-800 text-slate-400'
-                            }`}
-                          >
-                            {op.activo ? 'ACTIVO' : 'INACTIVO'}
-                          </span>
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-black text-sm text-white">{op.nombre}</span>
+                            <span
+                              className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
+                                op.activo
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : 'bg-slate-800 text-slate-400'
+                              }`}
+                            >
+                              {op.activo ? 'ACTIVO' : 'INACTIVO'}
+                            </span>
+                            <span
+                              className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
+                                rest.modalidad_sede === 'ROTATIVO'
+                                  ? 'bg-amber-500/20 text-amber-300'
+                                  : 'bg-indigo-500/20 text-indigo-300'
+                              }`}
+                            >
+                              {sedeBadge}
+                            </span>
+                            {op.tipo_sangre && (
+                              <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 flex items-center gap-1">
+                                <Droplets className="w-3 h-3" />
+                                RH {op.tipo_sangre}
+                              </span>
+                            )}
+                            {op.cargo && (
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300">
+                                {op.cargo}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-xs text-slate-400 mt-1 flex flex-wrap gap-x-3 gap-y-0.5">
+                            <span>
+                              PIN:{' '}
+                              <span className="font-mono font-bold text-emerald-400">{op.pin}</span>
+                            </span>
+                            {op.cedula && <span>CC: {op.cedula}</span>}
+                            {op.eps && <span>EPS: {op.eps}</span>}
+                            <span>Ingreso: {op.fecha_ingreso || formatDateOnly(op.creado_en)}</span>
+                          </div>
                         </div>
-                        <div className="text-xs text-slate-400 mt-0.5">
-                          PIN:{' '}
-                          <span className="font-mono font-bold text-emerald-400">{op.pin}</span> ·
-                          Creado {formatDateOnly(op.creado_en)}
+
+                        <button
+                          type="button"
+                          onClick={() => handleEditEmployee(op)}
+                          className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-white flex items-center gap-1.5"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                          Editar
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                        <div className="bg-slate-900/70 rounded-xl p-2.5 space-y-1">
+                          <div className="text-slate-300 flex items-center gap-1.5">
+                            <Phone className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                            <span>{op.telefono || 'Sin teléfono'}</span>
+                          </div>
+                          <div className="text-slate-400 flex items-start gap-1.5">
+                            <MapPin className="w-3.5 h-3.5 text-sky-400 shrink-0 mt-0.5" />
+                            <span>{op.direccion || 'Sin dirección registrada'}</span>
+                          </div>
+                        </div>
+
+                        <div className="bg-rose-950/20 border border-rose-500/20 rounded-xl p-2.5 space-y-1">
+                          <div className="text-[10px] font-black uppercase text-rose-300 flex items-center gap-1">
+                            <HeartHandshake className="w-3 h-3" />
+                            En caso de emergencia llamar a:
+                          </div>
+                          <div className="text-xs font-bold text-white">
+                            {op.contacto_emergencia_nombre || 'No registrado'}{' '}
+                            {op.contacto_emergencia_parentesco
+                              ? `(${op.contacto_emergencia_parentesco})`
+                              : ''}
+                          </div>
+                          <div className="text-xs text-rose-200 font-mono">
+                            {op.contacto_emergencia_telefono || 'Sin teléfono de emergencia'}
+                          </div>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => handleEditEmployee(op)}
-                        className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold text-white flex items-center gap-1.5"
-                      >
-                        <Edit3 className="w-3.5 h-3.5" />
-                        Editar
-                      </button>
+
+                      {rest && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-slate-400">
+                          <span>
+                            Turnos: {rest.turnos_permitidos.join(', ') || 'Todos'} ·{' '}
+                            {rest.dias_no_disponibles.length > 0
+                              ? `No trabaja: ${rest.dias_no_disponibles
+                                  .map((d) => DIAS_SEMANA[d]?.slice(0, 3))
+                                  .join(', ')}`
+                              : 'Disponible toda la semana'}{' '}
+                            · Roles: {rest.roles_habilitados.join(', ') || 'Cualquiera'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setTab('HORARIOS')}
+                            className="text-sky-400 hover:text-sky-300 font-bold"
+                          >
+                            Ajustar en Horarios →
+                          </button>
+                        </div>
+                      )}
                     </div>
-                  ))}
+                  );
+                })}
               </div>
             </div>
           </div>
+        )}
+
+        {/* ==================== TAB: SEDES, PISOS Y SÓTANOS ==================== */}
+        {tab === 'SEDES' && (
+          <SedesManager
+            sedes={db.sedes}
+            pisos={db.pisos}
+            tickets={db.tickets}
+            onUpsertSede={onUpsertSede}
+            onAddLevel={onAddLevel}
+            onUpdateLevel={onUpdateLevel}
+            onDeleteLevel={onDeleteLevel}
+            onNotify={notify}
+          />
+        )}
+
+        {/* ==================== TAB: HORARIOS Y PROGRAMACIÓN MENSUAL ==================== */}
+        {tab === 'HORARIOS' && (
+          <ScheduleManager
+            sedes={db.sedes}
+            sedeFilter={sedeFilter}
+            usuarios={db.usuarios}
+            horariosConfig={db.horarios_config}
+            programaciones={db.programaciones_mensuales}
+            onSaveConfig={onUpdateScheduleConfig}
+            onUpdateRestrictions={onUpdateEmployeeRestrictions}
+            onSaveSchedule={onSaveMonthlySchedule}
+            onSaveAllSchedules={onSaveAllMonthlySchedules}
+            onNotify={notify}
+          />
         )}
 
         {/* ==================== TAB: MENSUALIDADES ==================== */}
@@ -1182,7 +1767,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 space-y-4">
               <h2 className="font-black text-base text-white">Datos de Prueba (Seed)</h2>
               <p className="text-xs text-slate-400 leading-relaxed">
-                La aplicación funciona 100% offline-first desde el navegador del teléfono. Si deseas reiniciar los datos de prueba (2 sedes, empleados con PIN 1111–4444, motos activas, mensualidades y turnos de auditoría), haz clic abajo:
+                La aplicación funciona 100% offline-first desde el navegador del teléfono. Si deseas reiniciar los datos de prueba (2 sedes, colaboradores con PIN 1111–6666, ficha médica/emergencia, horarios, motos activas, mensualidades y turnos de auditoría), haz clic abajo:
               </p>
               <button
                 type="button"

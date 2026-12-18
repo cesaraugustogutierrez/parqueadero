@@ -21,7 +21,7 @@ export function buildEscPosTicket(payload: ThermalTicketPayload): Uint8Array {
     piso,
     operador,
     width,
-    nombreParqueadero = 'MOTOPARK PRO',
+    nombreParqueadero = 'PARKITY',
   } = payload;
 
   const cols = width === '80mm' ? 42 : 32;

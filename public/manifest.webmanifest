@@ -1,6 +1,6 @@
 {
-  "name": "MotoPark Pro - Parqueadero Multisede",
-  "short_name": "MotoPark Pro",
+  "name": "PARKITY - Parqueadero Multisede",
+  "short_name": "PARKITY",
   "description": "PWA Mobile-First para gestión operativa, POS Bluetooth y auditoría de parqueaderos de motos",
   "start_url": "./",
   "display": "standalone",
