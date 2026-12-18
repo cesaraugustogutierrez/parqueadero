@@ -5,6 +5,7 @@ import {
   Banknote,
   Bike,
   Camera,
+  Car,
   CheckCircle2,
   ClipboardCheck,
   Eye,
@@ -16,13 +17,13 @@ import {
   Receipt,
   RefreshCw,
   Smartphone,
+  Sparkles,
   Wallet,
   X,
+  Zap,
   ZoomIn,
 } from 'lucide-react';
 import {
-  TARIFA_DIA_COP,
-  TARIFA_MENSUALIDAD_COP,
   type Gasto,
   type Mensualidad,
   type PaymentMethod,
@@ -31,15 +32,21 @@ import {
   type Ticket,
   type Turno,
   type Usuario,
+  type VehicleTariffConfig,
+  type VehicleTypeId,
 } from '../types/parking';
 import {
-  calculateExitCharge,
   checkMensualidadStatus,
   compressImageFile,
   formatCOP,
   formatTimeOnly,
-  normalizePlaca,
 } from '../utils/formatters';
+import {
+  calculateVehicleExitCharge,
+  formatTariffSummary,
+  getTariffForVehicle,
+  normalizeVehicleIdentifier,
+} from '../utils/pricing';
 import { ThermalTicketModal } from './ThermalTicketModal';
 import { QrScannerModal } from './QrScannerModal';
 
@@ -50,11 +57,13 @@ interface OperatorDashboardProps {
   sede: Sede;
   pisos: Piso[];
   turno: Turno;
+  tarifasVehiculos: VehicleTariffConfig[];
   tickets: Ticket[];
   mensualidades: Mensualidad[];
   gastos: Gasto[];
   onRegisterEntry: (params: {
     placa: string;
+    tipoVehiculo?: VehicleTypeId;
     sedeId: string;
     pisoId: string;
     cantidadCascos: 0 | 1 | 2;
@@ -75,6 +84,7 @@ interface OperatorDashboardProps {
   ) => { ok: boolean; ticket?: Ticket };
   onRenewMensualidad: (params: {
     placa: string;
+    tipoVehiculo?: VehicleTypeId;
     nombreCliente: string;
     telefonoCliente: string;
     sedeId: string;
@@ -100,6 +110,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
   sede,
   pisos,
   turno,
+  tarifasVehiculos,
   tickets,
   mensualidades,
   gastos,
@@ -115,6 +126,21 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   // --- OPERACIÓN UNIFICADA (ENTRADA / SALIDA AUTOMÁTICA) ---
+  const activeVehicles = useMemo(
+    () => tarifasVehiculos.filter((v) => v.activo),
+    [tarifasVehiculos]
+  );
+  const [selectedVehicleId, setSelectedVehicleId] = useState<VehicleTypeId>(
+    () => tarifasVehiculos.find((v) => v.activo)?.id || 'MOTO'
+  );
+  const effectiveVehicle = useMemo(
+    () =>
+      activeVehicles.find((v) => v.id === selectedVehicleId) ||
+      activeVehicles[0] ||
+      getTariffForVehicle(tarifasVehiculos),
+    [activeVehicles, selectedVehicleId, tarifasVehiculos]
+  );
+
   const [placa, setPlaca] = useState('');
   const [selectedPisoId, setSelectedPisoId] = useState<string>(pisos[0]?.id || '');
   const [cascos, setCascos] = useState<0 | 1 | 2>(0);
@@ -177,30 +203,47 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
     [gastos, turno.id]
   );
 
-  const cleanPlaca = normalizePlaca(placa);
+  const cleanPlaca = normalizeVehicleIdentifier(placa, effectiveVehicle.requiere_placa);
+  const minIdLen = effectiveVehicle.requiere_placa ? 5 : 3;
 
-  // Detección automática: si la placa ya está adentro (o vino por QR/lista), pasa directo a Salida
+  // Detección automática: si el vehículo ya está adentro (o vino por QR/lista), pasa directo a Salida
   const matchedActiveTicket = useMemo(() => {
     if (selectedExitTicketId) {
       return activeSedeTickets.find((t) => t.id === selectedExitTicketId) || null;
     }
-    if (cleanPlaca.length >= 5) {
-      return activeSedeTickets.find((t) => normalizePlaca(t.placa) === cleanPlaca) || null;
+    if (cleanPlaca.length >= minIdLen) {
+      return (
+        activeSedeTickets.find(
+          (t) =>
+            normalizeVehicleIdentifier(
+              t.placa,
+              getTariffForVehicle(tarifasVehiculos, t.tipo_vehiculo).requiere_placa
+            ) === cleanPlaca || t.placa.toUpperCase() === cleanPlaca
+        ) || null
+      );
     }
     return null;
-  }, [activeSedeTickets, selectedExitTicketId, cleanPlaca]);
+  }, [activeSedeTickets, selectedExitTicketId, cleanPlaca, minIdLen, tarifasVehiculos]);
 
   const activeInOtherSede = useMemo(() => {
-    if (matchedActiveTicket || cleanPlaca.length < 5) return null;
+    if (matchedActiveTicket || cleanPlaca.length < minIdLen) return null;
     return (
       tickets.find(
         (t) =>
           t.estado === 'ACTIVO' &&
           t.sede_id !== sede.id &&
-          normalizePlaca(t.placa) === cleanPlaca
+          t.placa.toUpperCase() === cleanPlaca
       ) || null
     );
-  }, [matchedActiveTicket, tickets, sede.id, cleanPlaca]);
+  }, [matchedActiveTicket, tickets, sede.id, cleanPlaca, minIdLen]);
+
+  const matchedVehicleTariff = useMemo(
+    () =>
+      matchedActiveTicket
+        ? getTariffForVehicle(tarifasVehiculos, matchedActiveTicket.tipo_vehiculo)
+        : effectiveVehicle,
+    [matchedActiveTicket, tarifasVehiculos, effectiveVehicle]
+  );
 
   const exitCharge = useMemo(() => {
     if (!matchedActiveTicket) return null;
@@ -210,17 +253,21 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
       mCheck.status === 'ACTIVA' ||
       mCheck.status === 'POR_VENCER';
     return {
-      ...calculateExitCharge(matchedActiveTicket.fecha_entrada, isMensual),
+      ...calculateVehicleExitCharge({
+        fechaEntradaIso: matchedActiveTicket.fecha_entrada,
+        esMensualidadActiva: isMensual,
+        tariff: matchedVehicleTariff,
+      }),
       isMensual,
     };
-  }, [matchedActiveTicket, mensualidades]);
+  }, [matchedActiveTicket, mensualidades, matchedVehicleTariff]);
 
-  // Lista inferior de motos adentro filtrada automáticamente por lo que escribes en Placa
+  // Lista inferior de vehículos adentro filtrada automáticamente
   const filteredActiveTickets = useMemo(() => {
     if (!cleanPlaca) return activeSedeTickets;
     return activeSedeTickets.filter(
       (t) =>
-        normalizePlaca(t.placa).includes(cleanPlaca) ||
+        t.placa.toUpperCase().includes(cleanPlaca) ||
         t.id.toUpperCase().includes(cleanPlaca) ||
         t.consecutivo.toUpperCase().includes(cleanPlaca)
     );
@@ -252,10 +299,11 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
   };
 
   const handleQuickRenew = (metodoPago: PaymentMethod) => {
-    const clean = normalizePlaca(placa);
+    const clean = normalizeVehicleIdentifier(placa, effectiveVehicle.requiere_placa);
     if (!clean) return;
     onRenewMensualidad({
       placa: clean,
+      tipoVehiculo: effectiveVehicle.id,
       nombreCliente: mensualidadCheck.mensualidad?.nombre_cliente || 'Cliente Mensual',
       telefonoCliente: mensualidadCheck.mensualidad?.telefono_cliente || '',
       sedeId: sede.id,
@@ -265,23 +313,31 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
     });
     showToast(
       'ok',
-      `Mensualidad renovada para ${clean} (${formatCOP(TARIFA_MENSUALIDAD_COP)} en ${metodoPago}).`
+      `Mensualidad (${effectiveVehicle.nombre}) renovada para ${clean} (${formatCOP(
+        effectiveVehicle.valor_mensualidad
+      )} en ${metodoPago}).`
     );
   };
 
   const handlePlacaChange = (raw: string) => {
-    const next = normalizePlaca(raw);
+    const next = normalizeVehicleIdentifier(raw, effectiveVehicle.requiere_placa);
     setPlaca(next);
     setSelectedExitTicketId(null);
     setExitViaQr(false);
     setQuickConfirmedExit(null);
     setShowHelmetPhoto(false);
-    if (next.length >= 5) {
-      const found = activeSedeTickets.find((t) => normalizePlaca(t.placa) === next);
+    if (next.length >= minIdLen) {
+      const found = activeSedeTickets.find((t) => t.placa.toUpperCase() === next);
       setCascosEntregadosCheck(found ? found.cantidad_cascos === 0 : false);
     } else {
       setCascosEntregadosCheck(false);
     }
+  };
+
+  const handleGenerateShortCode = () => {
+    const suffix = String(Math.floor(100 + Math.random() * 900));
+    const code = `${effectiveVehicle.codigo_corto.slice(0, 4)}-${suffix}`;
+    handlePlacaChange(code);
   };
 
   const handleClearPlaca = () => {
@@ -295,10 +351,11 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
   const handleCreateEntry = () => {
     const res = onRegisterEntry({
       placa,
+      tipoVehiculo: effectiveVehicle.id,
       sedeId: sede.id,
       pisoId: selectedPisoId || pisos[0]?.id,
-      cantidadCascos: cascos,
-      fotoCascosUrl: fotoCascos,
+      cantidadCascos: effectiveVehicle.acepta_cascos ? cascos : 0,
+      fotoCascosUrl: effectiveVehicle.acepta_cascos ? fotoCascos : null,
       turnoId: turno.id,
       usuarioId: operador.id,
     });
@@ -323,7 +380,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
     try {
       const parsed = JSON.parse(decoded) as { id?: string; placa?: string };
       if (parsed.id) targetId = parsed.id;
-      if (parsed.placa) targetPlaca = normalizePlaca(parsed.placa);
+      if (parsed.placa) targetPlaca = parsed.placa.toUpperCase();
     } catch {
       // plain string QR
     }
@@ -332,23 +389,28 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
       (t) =>
         t.id === targetId ||
         t.consecutivo === targetId ||
-        (targetPlaca && normalizePlaca(t.placa) === targetPlaca) ||
-        normalizePlaca(t.placa) === normalizePlaca(targetId)
+        (targetPlaca && t.placa.toUpperCase() === targetPlaca) ||
+        t.placa.toUpperCase() === targetId.toUpperCase()
     );
 
     if (!match) {
-      showToast('err', `No se encontró moto activa para el QR escaneado (${targetId}).`);
+      showToast('err', `No se encontró vehículo activo para el QR escaneado (${targetId}).`);
       return;
     }
 
     // Si NO tiene cascos: confirmar salida automáticamente al escanear el QR
     if (match.cantidad_cascos === 0) {
+      const tariff = getTariffForVehicle(tarifasVehiculos, match.tipo_vehiculo);
       const mCheck = checkMensualidadStatus(match.placa, mensualidades);
       const isMensual =
         match.es_mensualidad ||
         mCheck.status === 'ACTIVA' ||
         mCheck.status === 'POR_VENCER';
-      const charge = calculateExitCharge(match.fecha_entrada, isMensual);
+      const charge = calculateVehicleExitCharge({
+        fechaEntradaIso: match.fecha_entrada,
+        esMensualidadActiva: isMensual,
+        tariff,
+      });
 
       const res = onRegisterExit({
         ticketId: match.id,
@@ -464,6 +526,9 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
   const printedPiso = printedTicket
     ? pisos.find((p) => p.id === printedTicket.piso_id) || pisos[0]
     : pisos[0];
+  const printedTariff = printedTicket
+    ? getTariffForVehicle(tarifasVehiculos, printedTicket.tipo_vehiculo)
+    : effectiveVehicle;
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 pb-24">
@@ -483,7 +548,12 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
           <div className="flex items-center gap-2">
             <div className="text-right bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-1">
               <div className="text-[10px] text-slate-400">En parqueadero</div>
-              <div className="text-sm font-black text-emerald-400">{activeSedeTickets.length} motos</div>
+              <div className="text-sm font-black text-emerald-400">
+                {activeSedeTickets.length}{' '}
+                {activeVehicles.length === 1
+                  ? activeVehicles[0].nombre.toLowerCase() + 's'
+                  : 'vehículos'}
+              </div>
             </div>
             <button
               type="button"
@@ -595,17 +665,83 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
               </div>
             )}
 
-            {/* Input Único Inteligente de Placa */}
+            {/* Selector de Tipo de Vehículo (si hay varios activos, o indicador del único activo) */}
+            {!matchedActiveTicket && (
+              <div className="bg-slate-900 border border-slate-800 rounded-3xl p-3.5">
+                {activeVehicles.length > 1 ? (
+                  <>
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-2">
+                      Tipo de Vehículo
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                      {activeVehicles.map((v) => {
+                        const selected = effectiveVehicle.id === v.id;
+                        return (
+                          <button
+                            key={v.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedVehicleId(v.id);
+                              if (!v.acepta_cascos) {
+                                setCascos(0);
+                                setFotoCascos(null);
+                              }
+                            }}
+                            className={`p-2.5 rounded-2xl border-2 text-left transition active:scale-95 ${
+                              selected
+                                ? 'border-emerald-400 bg-emerald-500/15'
+                                : 'border-slate-800 bg-slate-950'
+                            }`}
+                          >
+                            <div className="flex items-center gap-1.5">
+                              {v.id === 'CARRO' ? (
+                                <Car className="w-4 h-4 text-sky-400 shrink-0" />
+                              ) : v.id === 'MOTO_ELECTRICA' || v.id === 'SCOOTER' ? (
+                                <Zap className="w-4 h-4 text-amber-400 shrink-0" />
+                              ) : (
+                                <Bike className="w-4 h-4 text-emerald-400 shrink-0" />
+                              )}
+                              <span className="text-xs font-black text-white truncate">
+                                {v.nombre}
+                              </span>
+                            </div>
+                            <div className="text-[10px] text-emerald-300 font-semibold mt-0.5 truncate">
+                              {formatTariffSummary(v)}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                ) : (
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-black text-white flex items-center gap-1.5">
+                      <Bike className="w-4 h-4 text-emerald-400" />
+                      {effectiveVehicle.nombre}
+                    </span>
+                    <span className="font-bold text-emerald-300">
+                      {formatTariffSummary(effectiveVehicle)}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Input Único Inteligente de Placa / Código */}
             <div className="bg-slate-900 border border-slate-800 rounded-3xl p-4">
               <div className="flex items-center justify-between mb-2 gap-2">
                 <label className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                  Placa de la Moto
+                  {matchedActiveTicket
+                    ? `Placa / Código (${matchedVehicleTariff.nombre})`
+                    : effectiveVehicle.requiere_placa
+                    ? `Placa de ${effectiveVehicle.nombre}`
+                    : `Código / ID (${effectiveVehicle.nombre})`}
                 </label>
                 {matchedActiveTicket ? (
                   <span className="text-[11px] font-black px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
                     YA ESTÁ ADENTRO → SALIDA
                   </span>
-                ) : cleanPlaca.length >= 5 ? (
+                ) : cleanPlaca.length >= minIdLen ? (
                   <span className="text-[11px] font-black px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
                     PRIMERA VEZ → ENTRADA
                   </span>
@@ -621,22 +757,41 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                   type="text"
                   value={placa}
                   onChange={(e) => handlePlacaChange(e.target.value)}
-                  placeholder="ABC12D"
+                  placeholder={
+                    effectiveVehicle.requiere_placa
+                      ? effectiveVehicle.id === 'CARRO'
+                        ? 'ABC123'
+                        : 'ABC12D'
+                      : `${effectiveVehicle.codigo_corto}-01`
+                  }
                   autoCapitalize="characters"
                   autoComplete="off"
-                  className="w-full text-center text-4xl font-black tracking-[0.2em] uppercase py-4 px-10 rounded-2xl bg-amber-300 text-slate-950 placeholder:text-slate-950/30 border-4 border-slate-950 shadow-inner focus:outline-none focus:ring-4 focus:ring-emerald-400/50"
+                  className="w-full text-center text-4xl font-black tracking-[0.18em] uppercase py-4 px-10 rounded-2xl bg-amber-300 text-slate-950 placeholder:text-slate-950/30 border-4 border-slate-950 shadow-inner focus:outline-none focus:ring-4 focus:ring-emerald-400/50"
                 />
                 {placa && (
                   <button
                     type="button"
                     onClick={handleClearPlaca}
-                    title="Limpiar placa"
+                    title="Limpiar"
                     className="absolute right-3 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-slate-950/20 hover:bg-slate-950/35 text-slate-950 flex items-center justify-center"
                   >
                     <X className="w-4 h-4" />
                   </button>
                 )}
               </div>
+
+              {!matchedActiveTicket && !effectiveVehicle.requiere_placa && (
+                <div className="mt-2.5 flex justify-end">
+                  <button
+                    type="button"
+                    onClick={handleGenerateShortCode}
+                    className="px-3 py-1.5 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 text-sky-300 text-xs font-bold flex items-center gap-1.5"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    Generar código rápido ({effectiveVehicle.codigo_corto})
+                  </button>
+                </div>
+              )}
 
               {activeInOtherSede && (
                 <div className="mt-3 rounded-2xl bg-amber-500/15 border border-amber-400/50 p-3 text-xs text-amber-200">
@@ -692,8 +847,11 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                               })`}
                         </div>
                         <div className="text-xs text-slate-300">
-                          {mensualidadCheck.mensualidad.nombre_cliente} · Renovar 30 días por{' '}
-                          <span className="font-bold">{formatCOP(TARIFA_MENSUALIDAD_COP)}</span>
+                          {mensualidadCheck.mensualidad.nombre_cliente} · Renovar{' '}
+                          {effectiveVehicle.vigencia_mensualidad_dias} días por{' '}
+                          <span className="font-bold">
+                            {formatCOP(effectiveVehicle.valor_mensualidad)}
+                          </span>
                         </div>
                       </div>
                     </div>
@@ -754,7 +912,9 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <span className="inline-block text-[10px] font-black uppercase px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 mb-1">
-                      {exitViaQr ? 'QR ESCANEADO · SALIDA' : 'MOTO EN PARQUEADERO · SALIDA'}
+                      {exitViaQr
+                        ? `QR ESCANEADO · ${matchedVehicleTariff.nombre.toUpperCase()}`
+                        : `EN PARQUEADERO · ${matchedVehicleTariff.nombre.toUpperCase()}`}
                     </span>
                     <h2 className="text-lg sm:text-xl font-black text-white">
                       ¿Quieres darle salida a{' '}
@@ -876,12 +1036,13 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                   <div className="text-xs font-bold uppercase text-slate-400">
                     {exitCharge.isMensual
                       ? 'Mensualidad Activa'
-                      : `Total a Cobrar (${exitCharge.dias} día${exitCharge.dias > 1 ? 's' : ''} × ${formatCOP(
-                          TARIFA_DIA_COP
-                        )})`}
+                      : `Total a Cobrar · ${matchedVehicleTariff.nombre}`}
                   </div>
                   <div className="text-4xl font-black text-emerald-400 mt-1">
                     {formatCOP(exitCharge.valor)}
+                  </div>
+                  <div className="text-[11px] text-slate-400 mt-1">
+                    {exitCharge.detalleCalculo}
                   </div>
                 </div>
 
@@ -986,79 +1147,81 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                   </div>
                 </div>
 
-                {/* Módulo de Cascos + Cámara */}
-                <div className="bg-slate-900 border border-slate-800 rounded-3xl p-4">
-                  <div className="flex items-center justify-between mb-2.5">
-                    <label className="text-xs font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-                      <HardHat className="w-4 h-4 text-amber-400" />
-                      Cascos Recibidos
-                    </label>
+                {/* Módulo de Cascos + Cámara (solo si el vehículo acepta cascos) */}
+                {effectiveVehicle.acepta_cascos && (
+                  <div className="bg-slate-900 border border-slate-800 rounded-3xl p-4">
+                    <div className="flex items-center justify-between mb-2.5">
+                      <label className="text-xs font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                        <HardHat className="w-4 h-4 text-amber-400" />
+                        Cascos Recibidos
+                      </label>
+                      {cascos > 0 && (
+                        <span className="text-[11px] font-bold text-amber-300">
+                          Foto de evidencia habilitada
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2.5">
+                      {([0, 1, 2] as const).map((qty) => (
+                        <button
+                          key={qty}
+                          type="button"
+                          onClick={() => {
+                            setCascos(qty);
+                            if (qty === 0) setFotoCascos(null);
+                          }}
+                          className={`py-4 rounded-2xl border-2 font-black text-xl transition active:scale-95 ${
+                            cascos === qty
+                              ? 'border-amber-400 bg-amber-500/20 text-amber-300'
+                              : 'border-slate-800 bg-slate-950 text-slate-400'
+                          }`}
+                        >
+                          {qty} {qty === 1 ? 'Casco' : 'Cascos'}
+                        </button>
+                      ))}
+                    </div>
+
                     {cascos > 0 && (
-                      <span className="text-[11px] font-bold text-amber-300">
-                        Foto de evidencia habilitada
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="grid grid-cols-3 gap-2.5">
-                    {([0, 1, 2] as const).map((qty) => (
-                      <button
-                        key={qty}
-                        type="button"
-                        onClick={() => {
-                          setCascos(qty);
-                          if (qty === 0) setFotoCascos(null);
-                        }}
-                        className={`py-4 rounded-2xl border-2 font-black text-xl transition active:scale-95 ${
-                          cascos === qty
-                            ? 'border-amber-400 bg-amber-500/20 text-amber-300'
-                            : 'border-slate-800 bg-slate-950 text-slate-400'
-                        }`}
-                      >
-                        {qty} {qty === 1 ? 'Casco' : 'Cascos'}
-                      </button>
-                    ))}
-                  </div>
-
-                  {cascos > 0 && (
-                    <div className="mt-3">
-                      <input
-                        ref={helmetInputRef}
-                        type="file"
-                        accept="image/*"
-                        capture="environment"
-                        onChange={handleHelmetPhotoChange}
-                        className="hidden"
-                      />
-                      {fotoCascos ? (
-                        <div className="relative rounded-2xl overflow-hidden border border-emerald-500/50">
-                          <img
-                            src={fotoCascos}
-                            alt="Evidencia de cascos"
-                            className="w-full h-40 object-cover"
-                          />
+                      <div className="mt-3">
+                        <input
+                          ref={helmetInputRef}
+                          type="file"
+                          accept="image/*"
+                          capture="environment"
+                          onChange={handleHelmetPhotoChange}
+                          className="hidden"
+                        />
+                        {fotoCascos ? (
+                          <div className="relative rounded-2xl overflow-hidden border border-emerald-500/50">
+                            <img
+                              src={fotoCascos}
+                              alt="Evidencia de cascos"
+                              className="w-full h-40 object-cover"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => helmetInputRef.current?.click()}
+                              className="absolute bottom-2 right-2 px-3 py-1.5 rounded-xl bg-slate-950/90 text-white text-xs font-bold flex items-center gap-1.5 border border-slate-700"
+                            >
+                              <Camera className="w-4 h-4 text-amber-400" />
+                              Retomar Foto
+                            </button>
+                          </div>
+                        ) : (
                           <button
                             type="button"
                             onClick={() => helmetInputRef.current?.click()}
-                            className="absolute bottom-2 right-2 px-3 py-1.5 rounded-xl bg-slate-950/90 text-white text-xs font-bold flex items-center gap-1.5 border border-slate-700"
+                            className="w-full py-4 rounded-2xl border-2 border-dashed border-amber-400/60 bg-amber-500/10 hover:bg-amber-500/15 text-amber-300 font-black text-sm flex items-center justify-center gap-2 active:scale-98"
                           >
-                            <Camera className="w-4 h-4 text-amber-400" />
-                            Retomar Foto
+                            <Camera className="w-5 h-5" />
+                            TOMAR FOTO DE {cascos} CASCO{cascos > 1 ? 'S' : ''}
                           </button>
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => helmetInputRef.current?.click()}
-                          className="w-full py-4 rounded-2xl border-2 border-dashed border-amber-400/60 bg-amber-500/10 hover:bg-amber-500/15 text-amber-300 font-black text-sm flex items-center justify-center gap-2 active:scale-98"
-                        >
-                          <Camera className="w-5 h-5" />
-                          TOMAR FOTO DE {cascos} CASCO{cascos > 1 ? 'S' : ''}
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Botón Principal: Registrar Entrada e Imprimir */}
                 <button
@@ -1070,24 +1233,25 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                   REGISTRAR ENTRADA E IMPRIMIR (58mm)
                 </button>
 
-                {/* Lista de Motos Activas en la Sede (para salida rápida en 1 toque) */}
+                {/* Lista de Vehículos Activos en la Sede */}
                 <div className="space-y-2 pt-2">
                   <div className="flex items-center justify-between px-1">
                     <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                      Motos adentro ahora ({filteredActiveTickets.length})
+                      Vehículos adentro ahora ({filteredActiveTickets.length})
                     </h3>
-                    <span className="text-[11px] text-slate-500">Toca una para dar salida</span>
+                    <span className="text-[11px] text-slate-500">Toca uno para dar salida</span>
                   </div>
 
                   {filteredActiveTickets.length === 0 ? (
                     <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 text-center text-xs text-slate-400">
                       {cleanPlaca
-                        ? `La placa ${cleanPlaca} no está adentro: presiona "REGISTRAR ENTRADA" arriba.`
-                        : 'No hay motos activas en esta sede.'}
+                        ? `${cleanPlaca} no está adentro: presiona "REGISTRAR ENTRADA" arriba.`
+                        : 'No hay vehículos activos en esta sede.'}
                     </div>
                   ) : (
                     filteredActiveTickets.map((t) => {
                       const p = pisos.find((x) => x.id === t.piso_id);
+                      const vTariff = getTariffForVehicle(tarifasVehiculos, t.tipo_vehiculo);
                       return (
                         <button
                           key={t.id}
@@ -1096,9 +1260,12 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                           className="w-full p-3.5 rounded-2xl border bg-slate-900 border-slate-800 hover:border-amber-400/60 text-left flex items-center justify-between transition active:scale-[0.99]"
                         >
                           <div>
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
                               <span className="text-xl font-black tracking-wider text-white font-mono">
                                 {t.placa}
+                              </span>
+                              <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300">
+                                {vTariff.codigo_corto}
                               </span>
                               {t.es_mensualidad && (
                                 <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300">
@@ -1389,7 +1556,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
       <nav className="fixed bottom-0 inset-x-0 z-30 bg-slate-900/95 backdrop-blur border-t border-slate-800 px-2 py-2">
         <div className="max-w-lg mx-auto grid grid-cols-3 gap-1.5">
           {[
-            { id: 'OPERACION' as OperatorTab, label: 'Motos', icon: Bike },
+            { id: 'OPERACION' as OperatorTab, label: 'Vehículos', icon: Bike },
             { id: 'GASTOS' as OperatorTab, label: 'Gastos', icon: Wallet },
             { id: 'CIERRE' as OperatorTab, label: 'Cierre', icon: ClipboardCheck },
           ].map((item) => {
@@ -1421,6 +1588,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
           sede={sede}
           piso={printedPiso}
           operador={operador}
+          tariff={printedTariff}
           onClose={() => setPrintedTicket(null)}
         />
       )}

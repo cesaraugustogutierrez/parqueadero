@@ -32,6 +32,8 @@ export function App() {
     addLevelToSede,
     updateLevel,
     deleteLevel,
+    upsertVehicleTariff,
+    createCustomVehicleTariff,
     deleteMensualidad,
     updateGasConfig,
     bulkSyncToGas,
@@ -102,6 +104,8 @@ export function App() {
         onAddLevel={addLevelToSede}
         onUpdateLevel={updateLevel}
         onDeleteLevel={deleteLevel}
+        onUpsertVehicleTariff={upsertVehicleTariff}
+        onCreateCustomVehicleTariff={createCustomVehicleTariff}
         onRenewMensualidad={renewOrCreateMensualidad}
         onDeleteMensualidad={deleteMensualidad}
         onUpdateGasConfig={updateGasConfig}
@@ -131,6 +135,7 @@ export function App() {
       sede={currentSede}
       pisos={sedePisos}
       turno={currentTurno}
+      tarifasVehiculos={db.tarifas_vehiculos}
       tickets={db.tickets}
       mensualidades={db.mensualidades}
       gastos={db.gastos}

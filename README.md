@@ -5,7 +5,7 @@ Aplicación Web Progresiva (PWA) **Mobile-First** diseñada para operación ultr
 ## Características Principales
 
 - **Sedes, Pisos y Sótanos Dinámicos:** Inicia con 1 sede y 1 piso (`P1`) y permite crear nuevas sedes y agregar pisos (`P2`, `P3`...) o sótanos (`S1`, `S2`...) con capacidad independiente en tiempo real.
-- **Tarifas (COP):** Tarifa plana por día **$3.800** (múltiplos automáticos si supera 24h) y mensualidad **$50.000** (30 días).
+- **Tarifas Personalizables y Multi-Vehículo:** Activa uno o varios tipos de vehículo (**Moto**, **Carro**, **Bicicleta**, **Moto Eléctrica**, **Scooter** o tipos propios) y configura cobro por **Minuto, Fracción, Hora, Día o Mensualidad**, con tarifa mínima, minutos de gracia y tope diario.
 - **Acceso Rápido Operador:** Teclado numérico táctil con **PIN de 4 dígitos** + selección de Sede y Turno (Mañana, Tarde, Trasnocho).
 - **Entrada Ultra-Rápida:** Placa en mayúsculas automática, validación instantánea de mensualidad (activa / por vencer con renovación rápida / vencida), selector de piso y módulo de **Cascos (0, 1 o 2)** con foto desde cámara.
 - **Impresión POS Bluetooth (58 mm / 80 mm):** Comandos ESC/POS nativos con código QR compatible con **Web Bluetooth API**, **RawBT (Android)** e impresión del navegador.

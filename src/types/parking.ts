@@ -9,6 +9,8 @@ export type ShiftSlotCode = 'A' | 'B' | 'C';
 export type ModoHorario = 'HORARIO_FIJO' | '24_HORAS';
 export type TipoNivel = 'PISO' | 'SOTANO';
 export type ModalidadSede = 'SEDE_FIJA' | 'ROTATIVO';
+export type VehicleTypeId = 'MOTO' | 'CARRO' | 'BICICLETA' | 'MOTO_ELECTRICA' | 'SCOOTER' | string;
+export type BillingMode = 'MINUTO' | 'FRACCION' | 'HORA' | 'DIA';
 
 export const TARIFA_DIA_COP = 3800;
 export const TARIFA_MENSUALIDAD_COP = 50000;
@@ -89,6 +91,7 @@ export interface Ticket {
   consecutivo: string;
   sede_id: string;
   piso_id: string;
+  tipo_vehiculo?: VehicleTypeId;
   placa: string;
   fecha_entrada: string;
   fecha_salida: string | null;
@@ -109,6 +112,7 @@ export interface Ticket {
 export interface Mensualidad {
   id: string;
   placa: string;
+  tipo_vehiculo?: VehicleTypeId;
   nombre_cliente: string;
   telefono_cliente: string;
   sede_id: string; // 'sede-1' | 'sede-2' | 'AMBAS'
@@ -220,6 +224,27 @@ export interface ProgramacionMensual {
   alertas: string[];
 }
 
+export interface VehicleTariffConfig {
+  id: VehicleTypeId;
+  nombre: string;
+  codigo_corto: string;
+  activo: boolean;
+  acepta_cascos: boolean;
+  requiere_placa: boolean;
+  modo_cobro: BillingMode;
+  valor_minuto: number;
+  valor_fraccion: number;
+  minutos_fraccion: number;
+  valor_hora: number;
+  valor_dia: number;
+  tarifa_minima: number;
+  minutos_gracia: number;
+  tope_maximo_dia: number;
+  mensualidad_activa: boolean;
+  valor_mensualidad: number;
+  vigencia_mensualidad_dias: number;
+}
+
 export interface ParkingDatabase {
   sedes: Sede[];
   pisos: Piso[];
@@ -233,6 +258,7 @@ export interface ParkingDatabase {
   gasConfig: GasConfig;
   horarios_config: ConfiguracionHorarioSede[];
   programaciones_mensuales: ProgramacionMensual[];
+  tarifas_vehiculos: VehicleTariffConfig[];
 }
 
 export interface MensualidadCheckResult {

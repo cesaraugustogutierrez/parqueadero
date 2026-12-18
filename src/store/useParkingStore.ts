@@ -2,8 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { createSeedDatabase } from '../data/seed';
 import {
   SPREADSHEET_ID_DEFAULT,
-  TARIFA_MENSUALIDAD_COP,
-  VIGENCIA_MENSUALIDAD_DIAS,
+  type BillingMode,
   type ColaboradorRestricciones,
   type ConfiguracionHorarioSede,
   type GasConfig,
@@ -21,8 +20,15 @@ import {
   type TipoSangre,
   type Turno,
   type Usuario,
+  type VehicleTariffConfig,
+  type VehicleTypeId,
 } from '../types/parking';
-import { calculateExitCharge, checkMensualidadStatus, generateId, normalizePlaca } from '../utils/formatters';
+import { checkMensualidadStatus, generateId, normalizePlaca } from '../utils/formatters';
+import {
+  calculateVehicleExitCharge,
+  getTariffForVehicle,
+  normalizeVehicleIdentifier,
+} from '../utils/pricing';
 import { createDefaultScheduleConfig, normalizeRestrictions } from '../utils/scheduler';
 
 const STORAGE_KEY = 'parkity_db_v1';
@@ -80,6 +86,23 @@ function serializeProgramacionForGas(p: ProgramacionMensual) {
   };
 }
 
+function serializeTariffForGas(t: VehicleTariffConfig) {
+  return {
+    id: t.id,
+    nombre: t.nombre,
+    codigo_corto: t.codigo_corto,
+    activo: t.activo,
+    modo_cobro: t.modo_cobro,
+    valor_minuto: t.valor_minuto,
+    valor_fraccion: t.valor_fraccion,
+    minutos_fraccion: t.minutos_fraccion,
+    valor_hora: t.valor_hora,
+    valor_dia: t.valor_dia,
+    valor_mensualidad: t.valor_mensualidad,
+    config_json: JSON.stringify(t),
+  };
+}
+
 export interface UpsertSedeInput {
   id?: string;
   nombre: string;
@@ -132,12 +155,24 @@ function normalizeDatabase(parsed: Partial<ParkingDatabase>, seed: ParkingDataba
     };
   });
 
+  let tarifas_vehiculos: VehicleTariffConfig[] =
+    Array.isArray(parsed.tarifas_vehiculos) && parsed.tarifas_vehiculos.length > 0
+      ? parsed.tarifas_vehiculos
+      : seed.tarifas_vehiculos;
+
+  if (!tarifas_vehiculos.some((t) => t.activo) && tarifas_vehiculos.length > 0) {
+    tarifas_vehiculos = tarifas_vehiculos.map((t, idx) =>
+      idx === 0 ? { ...t, activo: true } : t
+    );
+  }
+
   return {
     ...seed,
     ...parsed,
     sedes,
     pisos,
     usuarios,
+    tarifas_vehiculos,
     gasConfig: {
       ...seed.gasConfig,
       ...(parsed.gasConfig || {}),
@@ -241,10 +276,11 @@ export function useParkingStore() {
     [db.turnos, db.gasConfig, pushToGas]
   );
 
-  // Registrar entrada de moto
+  // Registrar entrada de vehículo
   const registerEntry = useCallback(
     (params: {
       placa: string;
+      tipoVehiculo?: VehicleTypeId;
       sedeId: string;
       pisoId: string;
       cantidadCascos: 0 | 1 | 2;
@@ -252,18 +288,27 @@ export function useParkingStore() {
       turnoId: string;
       usuarioId: string;
     }): { ok: boolean; error?: string; ticket?: Ticket } => {
-      const cleanPlaca = normalizePlaca(params.placa);
-      if (cleanPlaca.length < 5) {
-        return { ok: false, error: 'Ingresa una placa válida (mínimo 5 caracteres).' };
+      const tariff = getTariffForVehicle(db.tarifas_vehiculos, params.tipoVehiculo);
+      const cleanPlaca = normalizeVehicleIdentifier(params.placa, tariff.requiere_placa);
+      const minLen = tariff.requiere_placa ? 5 : 3;
+      if (cleanPlaca.length < minLen) {
+        return {
+          ok: false,
+          error: tariff.requiere_placa
+            ? `Ingresa una placa válida de ${tariff.nombre} (mínimo ${minLen} caracteres).`
+            : `Ingresa un código/identificador válido para ${tariff.nombre} (mínimo ${minLen} caracteres).`,
+        };
       }
 
       const alreadyInside = db.tickets.find(
-        (t) => t.estado === 'ACTIVO' && normalizePlaca(t.placa) === cleanPlaca
+        (t) =>
+          t.estado === 'ACTIVO' &&
+          normalizeVehicleIdentifier(t.placa, tariff.requiere_placa) === cleanPlaca
       );
       if (alreadyInside) {
         return {
           ok: false,
-          error: `La moto ${cleanPlaca} ya tiene un ticket activo (${alreadyInside.consecutivo}).`,
+          error: `El vehículo ${cleanPlaca} ya tiene un ticket activo (${alreadyInside.consecutivo}).`,
         };
       }
 
@@ -278,18 +323,23 @@ export function useParkingStore() {
       }
 
       const mCheck = checkMensualidadStatus(cleanPlaca, db.mensualidades);
-      const esMensualidad = mCheck.status === 'ACTIVA' || mCheck.status === 'POR_VENCER';
+      const esMensualidad =
+        tariff.mensualidad_activa &&
+        (mCheck.status === 'ACTIVA' || mCheck.status === 'POR_VENCER');
 
       const nextNum = (db.consecutivos[params.sedeId] || 1000) + 1;
       const sedeIdx = db.sedes.findIndex((s) => s.id === params.sedeId);
       const prefix = `S${sedeIdx >= 0 ? sedeIdx + 1 : 1}`;
       const consecutivo = `${prefix}-${String(nextNum).padStart(6, '0')}`;
 
+      const finalCascos: 0 | 1 | 2 = tariff.acepta_cascos ? params.cantidadCascos : 0;
+
       const newTicket: Ticket = {
         id: `TK-${nextNum}`,
         consecutivo,
         sede_id: params.sedeId,
         piso_id: params.pisoId,
+        tipo_vehiculo: tariff.id,
         placa: cleanPlaca,
         fecha_entrada: new Date().toISOString(),
         fecha_salida: null,
@@ -297,9 +347,9 @@ export function useParkingStore() {
         usuario_entrada_id: params.usuarioId,
         turno_salida_id: null,
         usuario_salida_id: null,
-        cantidad_cascos: params.cantidadCascos,
-        foto_cascos_url: params.cantidadCascos > 0 ? params.fotoCascosUrl : null,
-        cascos_entregados: params.cantidadCascos === 0,
+        cantidad_cascos: finalCascos,
+        foto_cascos_url: finalCascos > 0 ? params.fotoCascosUrl : null,
+        cascos_entregados: finalCascos === 0,
         es_mensualidad: esMensualidad,
         dias_cobrados: 1,
         valor_cobrado: 0,
@@ -321,10 +371,19 @@ export function useParkingStore() {
       void pushToGas('tickets', newTicket, db.gasConfig);
       return { ok: true, ticket: newTicket };
     },
-    [db.tickets, db.pisos, db.sedes, db.mensualidades, db.consecutivos, db.gasConfig, pushToGas]
+    [
+      db.tickets,
+      db.pisos,
+      db.sedes,
+      db.mensualidades,
+      db.consecutivos,
+      db.tarifas_vehiculos,
+      db.gasConfig,
+      pushToGas,
+    ]
   );
 
-  // Registrar salida de moto
+  // Registrar salida de vehículo
   const registerExit = useCallback(
     (params: {
       ticketId: string;
@@ -344,10 +403,15 @@ export function useParkingStore() {
         };
       }
 
+      const tariff = getTariffForVehicle(db.tarifas_vehiculos, target.tipo_vehiculo);
       const mCheck = checkMensualidadStatus(target.placa, db.mensualidades);
       const isActiveMensualidad =
         target.es_mensualidad || mCheck.status === 'ACTIVA' || mCheck.status === 'POR_VENCER';
-      const charge = calculateExitCharge(target.fecha_entrada, isActiveMensualidad);
+      const charge = calculateVehicleExitCharge({
+        fechaEntradaIso: target.fecha_entrada,
+        esMensualidadActiva: isActiveMensualidad,
+        tariff,
+      });
       const finalMethod = isActiveMensualidad ? 'MENSUALIDAD' : params.metodoPago;
 
       const updatedTicket: Ticket = {
@@ -384,7 +448,7 @@ export function useParkingStore() {
       void pushToGas('tickets', updatedTicket, db.gasConfig);
       return { ok: true, ticket: updatedTicket };
     },
-    [db.tickets, db.mensualidades, db.gasConfig, pushToGas]
+    [db.tickets, db.mensualidades, db.tarifas_vehiculos, db.gasConfig, pushToGas]
   );
 
   // Cambiar método de pago de una salida recién cerrada (útil tras salida rápida por QR)
@@ -446,10 +510,11 @@ export function useParkingStore() {
     [db.tickets, db.turnos, db.gasConfig, pushToGas]
   );
 
-  // Renovar o crear mensualidad ($50.000 COP / 30 días)
+  // Renovar o crear mensualidad según tarifa del tipo de vehículo
   const renewOrCreateMensualidad = useCallback(
     (params: {
       placa: string;
+      tipoVehiculo?: VehicleTypeId;
       nombreCliente: string;
       telefonoCliente: string;
       sedeId: string;
@@ -460,8 +525,14 @@ export function useParkingStore() {
       const cleanPlaca = normalizePlaca(params.placa);
       const now = new Date();
       const existing = db.mensualidades.find((m) => normalizePlaca(m.placa) === cleanPlaca);
+      const tariff = getTariffForVehicle(
+        db.tarifas_vehiculos,
+        params.tipoVehiculo || existing?.tipo_vehiculo
+      );
+      const valorMensual = Math.max(0, tariff.valor_mensualidad || 50000);
+      const vigenciaDias = Math.max(1, tariff.vigencia_mensualidad_dias || 30);
 
-      // Si aún tiene días vigentes, sumar 30 días a su vencimiento actual; si no, desde hoy
+      // Si aún tiene días vigentes, sumar vigencia a su vencimiento actual; si no, desde hoy
       let baseDate = now;
       if (existing) {
         const currentEnd = new Date(existing.fecha_vencimiento);
@@ -470,17 +541,18 @@ export function useParkingStore() {
         }
       }
       const newEnd = new Date(baseDate);
-      newEnd.setDate(newEnd.getDate() + VIGENCIA_MENSUALIDAD_DIAS);
+      newEnd.setDate(newEnd.getDate() + vigenciaDias);
 
       const updated: Mensualidad = {
         id: existing ? existing.id : generateId('men'),
         placa: cleanPlaca,
+        tipo_vehiculo: tariff.id,
         nombre_cliente: params.nombreCliente || existing?.nombre_cliente || 'Cliente Mensual',
         telefono_cliente: params.telefonoCliente || existing?.telefono_cliente || '',
         sede_id: params.sedeId || existing?.sede_id || 'AMBAS',
         fecha_inicio: now.toISOString(),
         fecha_vencimiento: newEnd.toISOString(),
-        valor_pagado: TARIFA_MENSUALIDAD_COP,
+        valor_pagado: valorMensual,
         metodo_pago: params.metodoPago,
       };
 
@@ -488,7 +560,7 @@ export function useParkingStore() {
         id: generateId('pm'),
         mensualidad_id: updated.id,
         placa: cleanPlaca,
-        valor: TARIFA_MENSUALIDAD_COP,
+        valor: valorMensual,
         metodo_pago: params.metodoPago,
         turno_id: params.turnoId || 'ADMIN',
         sede_id: params.sedeId,
@@ -505,8 +577,8 @@ export function useParkingStore() {
         turnos: params.turnoId
           ? prev.turnos.map((tur) => {
               if (tur.id !== params.turnoId) return tur;
-              const addEf = params.metodoPago === 'EFECTIVO' ? TARIFA_MENSUALIDAD_COP : 0;
-              const addTr = params.metodoPago === 'TRANSFERENCIA' ? TARIFA_MENSUALIDAD_COP : 0;
+              const addEf = params.metodoPago === 'EFECTIVO' ? valorMensual : 0;
+              const addTr = params.metodoPago === 'TRANSFERENCIA' ? valorMensual : 0;
               const newEf = tur.total_efectivo + addEf;
               return {
                 ...tur,
@@ -522,7 +594,7 @@ export function useParkingStore() {
       void pushToGas('pagos_mensualidad', pago, db.gasConfig);
       return updated;
     },
-    [db.mensualidades, db.gasConfig, pushToGas]
+    [db.mensualidades, db.tarifas_vehiculos, db.gasConfig, pushToGas]
   );
 
   // Registrar gasto de caja menor (descuenta automáticamente del efectivo)
@@ -905,6 +977,90 @@ export function useParkingStore() {
     [db.pisos, db.tickets]
   );
 
+  // CRUD Tarifas y Tipos de Vehículo
+  const upsertVehicleTariff = useCallback(
+    (tariff: VehicleTariffConfig): { ok: boolean; error?: string } => {
+      if (!tariff.nombre.trim()) {
+        return { ok: false, error: 'El tipo de vehículo debe tener un nombre.' };
+      }
+
+      const nextList = db.tarifas_vehiculos.some((t) => t.id === tariff.id)
+        ? db.tarifas_vehiculos.map((t) => (t.id === tariff.id ? tariff : t))
+        : [...db.tarifas_vehiculos, tariff];
+
+      if (!nextList.some((t) => t.activo)) {
+        return {
+          ok: false,
+          error: 'Debe permanecer al menos 1 tipo de vehículo activo para operar.',
+        };
+      }
+
+      setDb((prev) => ({
+        ...prev,
+        tarifas_vehiculos: nextList,
+      }));
+      void pushToGas('tarifas_vehiculos', serializeTariffForGas(tariff), db.gasConfig);
+      return { ok: true };
+    },
+    [db.tarifas_vehiculos, db.gasConfig, pushToGas]
+  );
+
+  const createCustomVehicleTariff = useCallback(
+    (input: {
+      nombre: string;
+      acepta_cascos: boolean;
+      requiere_placa: boolean;
+      modo_cobro: BillingMode;
+      valor_base: number;
+      valor_mensualidad: number;
+    }): { ok: boolean; error?: string; tariff?: VehicleTariffConfig } => {
+      const cleanName = input.nombre.trim();
+      if (!cleanName) {
+        return { ok: false, error: 'Ingresa el nombre del tipo de vehículo.' };
+      }
+      const id = cleanName
+        .toUpperCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^A-Z0-9]+/g, '_')
+        .replace(/^_|_$/g, '');
+
+      if (!id || db.tarifas_vehiculos.some((t) => t.id === id)) {
+        return { ok: false, error: `Ya existe un tipo de vehículo llamado "${cleanName}".` };
+      }
+
+      const baseVal = Math.max(0, Math.round(input.valor_base || 0));
+      const newTariff: VehicleTariffConfig = {
+        id,
+        nombre: cleanName,
+        codigo_corto: id.slice(0, 6),
+        activo: true,
+        acepta_cascos: input.acepta_cascos,
+        requiere_placa: input.requiere_placa,
+        modo_cobro: input.modo_cobro,
+        valor_minuto: input.modo_cobro === 'MINUTO' ? baseVal : 50,
+        valor_fraccion: input.modo_cobro === 'FRACCION' ? baseVal : 1200,
+        minutos_fraccion: 30,
+        valor_hora: input.modo_cobro === 'HORA' ? baseVal : 2000,
+        valor_dia: input.modo_cobro === 'DIA' ? baseVal : 4000,
+        tarifa_minima: 0,
+        minutos_gracia: 0,
+        tope_maximo_dia: 0,
+        mensualidad_activa: input.valor_mensualidad > 0,
+        valor_mensualidad: Math.max(0, Math.round(input.valor_mensualidad || 0)),
+        vigencia_mensualidad_dias: 30,
+      };
+
+      setDb((prev) => ({
+        ...prev,
+        tarifas_vehiculos: [...prev.tarifas_vehiculos, newTariff],
+      }));
+      void pushToGas('tarifas_vehiculos', serializeTariffForGas(newTariff), db.gasConfig);
+      return { ok: true, tariff: newTariff };
+    },
+    [db.tarifas_vehiculos, db.gasConfig, pushToGas]
+  );
+
   const deleteMensualidad = useCallback((id: string) => {
     setDb((prev) => ({
       ...prev,
@@ -942,6 +1098,7 @@ export function useParkingStore() {
             gastos: db.gastos,
             horarios_config: db.horarios_config.map(serializeHorarioForGas),
             programacion_mensual: db.programaciones_mensuales.map(serializeProgramacionForGas),
+            tarifas_vehiculos: db.tarifas_vehiculos.map(serializeTariffForGas),
           },
         }),
       });
@@ -985,6 +1142,8 @@ export function useParkingStore() {
     addLevelToSede,
     updateLevel,
     deleteLevel,
+    upsertVehicleTariff,
+    createCustomVehicleTariff,
     deleteMensualidad,
     updateGasConfig,
     bulkSyncToGas,

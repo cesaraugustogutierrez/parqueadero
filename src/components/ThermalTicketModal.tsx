@@ -1,15 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import { Bluetooth, Printer, Smartphone, X, CheckCircle2, AlertTriangle } from 'lucide-react';
-import {
-  TARIFA_DIA_COP,
-  type Piso,
-  type PrinterWidth,
-  type Sede,
-  type Ticket,
-  type Usuario,
+import type {
+  Piso,
+  PrinterWidth,
+  Sede,
+  Ticket,
+  Usuario,
+  VehicleTariffConfig,
 } from '../types/parking';
-import { formatCOP, formatDateTime } from '../utils/formatters';
+import { formatDateTime } from '../utils/formatters';
+import { formatTariffSummary } from '../utils/pricing';
 import { printViaRawBT, printViaWebBluetooth } from '../utils/posPrinter';
 
 interface ThermalTicketModalProps {
@@ -17,6 +18,7 @@ interface ThermalTicketModalProps {
   sede: Sede;
   piso: Piso;
   operador: Usuario;
+  tariff?: VehicleTariffConfig;
   onClose: () => void;
 }
 
@@ -25,6 +27,7 @@ export const ThermalTicketModal: React.FC<ThermalTicketModalProps> = ({
   sede,
   piso,
   operador,
+  tariff,
   onClose,
 }) => {
   const [width, setWidth] = useState<PrinterWidth>('58mm');
@@ -42,7 +45,7 @@ export const ThermalTicketModal: React.FC<ThermalTicketModalProps> = ({
   const handleBluetooth = async () => {
     setPrintingBt(true);
     setStatusMsg(null);
-    const res = await printViaWebBluetooth({ ticket, sede, piso, operador, width });
+    const res = await printViaWebBluetooth({ ticket, sede, piso, operador, width, tariff });
     setPrintingBt(false);
     setStatusMsg({ type: res.ok ? 'ok' : 'err', text: res.message });
   };
@@ -52,7 +55,7 @@ export const ThermalTicketModal: React.FC<ThermalTicketModalProps> = ({
       type: 'ok',
       text: 'Enviando comandos ESC/POS a RawBT (Android)...',
     });
-    printViaRawBT({ ticket, sede, piso, operador, width });
+    printViaRawBT({ ticket, sede, piso, operador, width, tariff });
   };
 
   const handleBrowserPrint = () => {
@@ -110,12 +113,17 @@ export const ThermalTicketModal: React.FC<ThermalTicketModalProps> = ({
             </div>
 
             <div className="text-center py-2 border-b border-dashed border-slate-400">
-              <div className="text-[10px] uppercase">Placa</div>
+              <div className="text-[10px] uppercase">
+                {tariff ? `${tariff.nombre} · ` : ''}
+                {tariff?.requiere_placa === false ? 'Código / Placa' : 'Placa'}
+              </div>
               <div className="text-3xl font-black tracking-widest">{ticket.placa}</div>
               <div className="text-[11px] font-bold mt-0.5">
                 {ticket.es_mensualidad
                   ? '*** MENSUALIDAD ACTIVA ***'
-                  : `TARIFA PLANA DÍA: ${formatCOP(TARIFA_DIA_COP)}`}
+                  : tariff
+                  ? formatTariffSummary(tariff)
+                  : 'TARIFA PLANA DÍA: $3.800'}
               </div>
             </div>
 
@@ -132,12 +140,14 @@ export const ThermalTicketModal: React.FC<ThermalTicketModalProps> = ({
                 <span>Ubicación:</span>
                 <span className="font-bold">{piso.nombre}</span>
               </div>
-              <div className="flex justify-between">
-                <span>Cascos:</span>
-                <span className="font-bold">
-                  {ticket.cantidad_cascos} {ticket.foto_cascos_url ? '(Foto OK)' : ''}
-                </span>
-              </div>
+              {(tariff?.acepta_cascos || ticket.cantidad_cascos > 0) && (
+                <div className="flex justify-between">
+                  <span>Cascos:</span>
+                  <span className="font-bold">
+                    {ticket.cantidad_cascos} {ticket.foto_cascos_url ? '(Foto OK)' : ''}
+                  </span>
+                </div>
+              )}
               <div className="flex justify-between">
                 <span>Operador:</span>
                 <span className="font-bold">{operador.nombre}</span>
@@ -155,7 +165,7 @@ export const ThermalTicketModal: React.FC<ThermalTicketModalProps> = ({
               )}
               <div className="text-[10px] mt-1 font-bold">ID: {ticket.id}</div>
               <div className="text-[9px] text-slate-600 mt-1">
-                Conserve este tiquete para retirar su moto y cascos.
+                Conserve este tiquete para retirar su vehículo.
               </div>
             </div>
           </div>

@@ -92,7 +92,8 @@ erDiagram
 | `consecutivo` | `string` | Consecutivo legible (`S1-000125`) |
 | `sede_id` | `string` (FK) | Sede del ingreso |
 | `piso_id` | `string` (FK) | Piso asignado |
-| `placa` | `string` | Placa en mayúsculas (`ABC12D`) |
+| `tipo_vehiculo` | `string?` | Tipo (`MOTO`, `CARRO`, `BICICLETA`, `MOTO_ELECTRICA`, `SCOOTER`, ...) |
+| `placa` | `string` | Placa o código corto en mayúsculas |
 | `fecha_entrada` | `ISO8601` | Timestamp exacto de entrada |
 | `fecha_salida` | `ISO8601?` | Timestamp exacto de salida |
 | `turno_entrada_id` | `string` (FK) | Turno que registró el ingreso |
@@ -112,7 +113,8 @@ erDiagram
 | Columna | Tipo | Descripción |
 |---|---|---|
 | `id` | `string` (PK) | Identificador único |
-| `placa` | `string` (UNIQUE) | Placa del vehículo |
+| `placa` | `string` (UNIQUE) | Placa o código del vehículo |
+| `tipo_vehiculo` | `string?` | Tipo de vehículo de la mensualidad |
 | `nombre_cliente` | `string` | Propietario |
 | `telefono_cliente` | `string` | Teléfono WhatsApp |
 | `sede_id` | `string` | Sede principal o `AMBAS` |
@@ -169,3 +171,19 @@ erDiagram
 | `total_puestos` | `number` | Total de puestos requeridos en el mes |
 | `programacion_json` | `JSON` | Días, turnos, puestos y resumen por colaborador |
 | `creado_en` | `ISO8601` | Fecha de generación/edición |
+
+### 11. `tarifas_vehiculos`
+| Columna | Tipo | Descripción |
+|---|---|---|
+| `id` | `string` (PK) | Identificador (`MOTO`, `CARRO`, `BICICLETA`, `MOTO_ELECTRICA`, `SCOOTER`, ...) |
+| `nombre` | `string` | Nombre visible del tipo de vehículo |
+| `codigo_corto` | `string` | Prefijo/etiqueta corta |
+| `activo` | `boolean` | Si está habilitado para operar |
+| `modo_cobro` | `enum` | `MINUTO` \| `FRACCION` \| `HORA` \| `DIA` |
+| `valor_minuto` | `number` | Valor por minuto (COP) |
+| `valor_fraccion` | `number` | Valor por fracción (COP) |
+| `minutos_fraccion` | `number` | Duración en minutos de cada fracción |
+| `valor_hora` | `number` | Valor por hora (COP) |
+| `valor_dia` | `number` | Valor tarifa plana por día (COP) |
+| `valor_mensualidad` | `number` | Valor mensualidad (COP) |
+| `config_json` | `JSON` | Configuración completa (incluye tarifa mínima, gracia, tope diario, cascos y placa) |

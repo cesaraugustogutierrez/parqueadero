@@ -1,5 +1,6 @@
-import type { Piso, PrinterWidth, Sede, Ticket, Usuario } from '../types/parking';
-import { formatCOP, formatDateTime } from './formatters';
+import type { Piso, PrinterWidth, Sede, Ticket, Usuario, VehicleTariffConfig } from '../types/parking';
+import { formatDateTime } from './formatters';
+import { formatTariffSummary } from './pricing';
 
 export interface ThermalTicketPayload {
   ticket: Ticket;
@@ -7,6 +8,7 @@ export interface ThermalTicketPayload {
   piso: Piso;
   operador: Usuario;
   width: PrinterWidth;
+  tariff?: VehicleTariffConfig;
   nombreParqueadero?: string;
 }
 
@@ -21,6 +23,7 @@ export function buildEscPosTicket(payload: ThermalTicketPayload): Uint8Array {
     piso,
     operador,
     width,
+    tariff,
     nombreParqueadero = 'PARKITY',
   } = payload;
 
@@ -63,7 +66,15 @@ export function buildEscPosTicket(payload: ThermalTicketPayload): Uint8Array {
   push(0x1d, 0x21, 0x22);
   pushText(`${ticket.placa}\n`);
   push(0x1d, 0x21, 0x00);
-  pushText(ticket.es_mensualidad ? '*** MENSUALIDAD ACTIVA ***\n' : `TARIFA DIA: ${formatCOP(3800)}\n`);
+  if (tariff) {
+    pushText(`Tipo: ${tariff.nombre}\n`);
+  }
+  const tariffLine = ticket.es_mensualidad
+    ? '*** MENSUALIDAD ACTIVA ***'
+    : tariff
+    ? formatTariffSummary(tariff)
+    : 'TARIFA DIA: $3.800';
+  pushText(`${tariffLine}\n`);
   push(0x1b, 0x45, 0x00);
   pushText(divider);
 
@@ -72,7 +83,9 @@ export function buildEscPosTicket(payload: ThermalTicketPayload): Uint8Array {
   pushText(`Consecutivo : ${ticket.consecutivo}\n`);
   pushText(`Entrada     : ${formatDateTime(ticket.fecha_entrada)}\n`);
   pushText(`Ubicacion   : ${piso.nombre}\n`);
-  pushText(`Cascos      : ${ticket.cantidad_cascos} ${ticket.foto_cascos_url ? '(Con Foto)' : ''}\n`);
+  if (tariff?.acepta_cascos || ticket.cantidad_cascos > 0) {
+    pushText(`Cascos      : ${ticket.cantidad_cascos} ${ticket.foto_cascos_url ? '(Con Foto)' : ''}\n`);
+  }
   pushText(`Operador    : ${operador.nombre}\n`);
   pushText(divider);
 
@@ -96,7 +109,7 @@ export function buildEscPosTicket(payload: ThermalTicketPayload): Uint8Array {
   push(0x1d, 0x28, 0x6b, 0x03, 0x00, 0x31, 0x51, 0x30);
 
   pushText(`\nID: ${ticket.id}\n`);
-  pushText('Conserve este tiquete para\nretirar su moto y cascos.\n');
+  pushText('Conserve este tiquete para\nretirar su vehiculo.\n');
   pushText('\n\n\n');
   // Corte parcial (si la impresora soporta)
   push(0x1d, 0x56, 0x42, 0x00);

@@ -14,6 +14,7 @@ import {
   type Usuario,
 } from '../types/parking';
 import { createDefaultScheduleConfig } from '../utils/scheduler';
+import { createDefaultVehicleTariffs } from '../utils/pricing';
 
 function makeHelmetSvgDataUrl(label: string, color1: string, color2?: string): string {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="420" height="300" viewBox="0 0 420 300">
@@ -267,6 +268,7 @@ export function createSeedDatabase(): ParkingDatabase {
     {
       id: 'men-1',
       placa: 'ABC12D',
+      tipo_vehiculo: 'MOTO',
       nombre_cliente: 'Mateo Salazar',
       telefono_cliente: '3004125566',
       sede_id: 'AMBAS',
@@ -278,6 +280,7 @@ export function createSeedDatabase(): ParkingDatabase {
     {
       id: 'men-2',
       placa: 'XYZ98F',
+      tipo_vehiculo: 'MOTO',
       nombre_cliente: 'Laura Patiño',
       telefono_cliente: '3157789012',
       sede_id: 'sede-1',
@@ -289,6 +292,7 @@ export function createSeedDatabase(): ParkingDatabase {
     {
       id: 'men-3',
       placa: 'MNO45G',
+      tipo_vehiculo: 'MOTO',
       nombre_cliente: 'Diego Restrepo',
       telefono_cliente: '3209871122',
       sede_id: 'sede-1',
@@ -300,6 +304,7 @@ export function createSeedDatabase(): ParkingDatabase {
     {
       id: 'men-4',
       placa: 'KLP77H',
+      tipo_vehiculo: 'MOTO',
       nombre_cliente: 'Sofía Mejía',
       telefono_cliente: '3123345566',
       sede_id: 'sede-1',
@@ -311,6 +316,7 @@ export function createSeedDatabase(): ParkingDatabase {
     {
       id: 'men-5',
       placa: 'QWE33J',
+      tipo_vehiculo: 'MOTO',
       nombre_cliente: 'Felipe Ospina',
       telefono_cliente: '3186543210',
       sede_id: 'sede-1',
@@ -674,5 +680,6 @@ export function createSeedDatabase(): ParkingDatabase {
     },
     horarios_config,
     programaciones_mensuales: [],
+    tarifas_vehiculos: createDefaultVehicleTariffs(),
   };
 }

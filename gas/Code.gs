@@ -31,7 +31,7 @@ const SCHEMAS = {
     'efectivo_neto_entregar', 'observaciones_cierre'
   ],
   tickets: [
-    'id', 'consecutivo', 'sede_id', 'piso_id', 'placa',
+    'id', 'consecutivo', 'sede_id', 'piso_id', 'tipo_vehiculo', 'placa',
     'fecha_entrada', 'fecha_salida',
     'turno_entrada_id', 'usuario_entrada_id',
     'turno_salida_id', 'usuario_salida_id',
@@ -40,7 +40,7 @@ const SCHEMAS = {
     'metodo_pago', 'estado'
   ],
   mensualidades: [
-    'id', 'placa', 'nombre_cliente', 'telefono_cliente',
+    'id', 'placa', 'tipo_vehiculo', 'nombre_cliente', 'telefono_cliente',
     'sede_id', 'fecha_inicio', 'fecha_vencimiento',
     'valor_pagado', 'metodo_pago'
   ],
@@ -58,6 +58,11 @@ const SCHEMAS = {
   programacion_mensual: [
     'id', 'sede_id', 'anio', 'mes', 'modo',
     'puestos_cubiertos', 'total_puestos', 'programacion_json', 'creado_en'
+  ],
+  tarifas_vehiculos: [
+    'id', 'nombre', 'codigo_corto', 'activo', 'modo_cobro',
+    'valor_minuto', 'valor_fraccion', 'minutos_fraccion',
+    'valor_hora', 'valor_dia', 'valor_mensualidad', 'config_json'
   ]
 };
 

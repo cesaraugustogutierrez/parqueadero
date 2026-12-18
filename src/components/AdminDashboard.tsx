@@ -22,6 +22,7 @@ import {
   RotateCcw,
   Search,
   ShieldAlert,
+  Tag,
   TrendingUp,
   Users,
   X,
@@ -37,8 +38,7 @@ import {
   YAxis,
 } from 'recharts';
 import {
-  TARIFA_DIA_COP,
-  TARIFA_MENSUALIDAD_COP,
+  type BillingMode,
   type ColaboradorRestricciones,
   type ConfiguracionHorarioSede,
   type GasConfig,
@@ -52,12 +52,15 @@ import {
   type TipoNivel,
   type TipoSangre,
   type Usuario,
+  type VehicleTariffConfig,
+  type VehicleTypeId,
 } from '../types/parking';
 import {
   sortNiveles,
   type UpsertEmployeeInput,
   type UpsertSedeInput,
 } from '../store/useParkingStore';
+import { getTariffForVehicle, normalizeVehicleIdentifier } from '../utils/pricing';
 import {
   DEFAULT_ROLES_CATALOG,
   getDefaultRestrictions,
@@ -66,19 +69,20 @@ import {
 } from '../utils/scheduler';
 import { ScheduleManager } from './ScheduleManager';
 import { SedesManager } from './SedesManager';
+import { TariffsManager } from './TariffsManager';
 import {
   checkMensualidadStatus,
   DIAS_SEMANA,
   formatCOP,
   formatDateOnly,
   formatDateTime,
-  normalizePlaca,
 } from '../utils/formatters';
 
 type AdminTab =
   | 'DASHBOARD'
   | 'AUDITORIA'
   | 'SEDES'
+  | 'TARIFAS'
   | 'EMPLEADOS'
   | 'HORARIOS'
   | 'MENSUALIDADES'
@@ -108,8 +112,18 @@ interface AdminDashboardProps {
     updates: { nombre?: string; capacidad?: number }
   ) => { ok: boolean; error?: string };
   onDeleteLevel: (nivelId: string) => { ok: boolean; error?: string };
+  onUpsertVehicleTariff: (tariff: VehicleTariffConfig) => { ok: boolean; error?: string };
+  onCreateCustomVehicleTariff: (input: {
+    nombre: string;
+    acepta_cascos: boolean;
+    requiere_placa: boolean;
+    modo_cobro: BillingMode;
+    valor_base: number;
+    valor_mensualidad: number;
+  }) => { ok: boolean; error?: string; tariff?: VehicleTariffConfig };
   onRenewMensualidad: (params: {
     placa: string;
+    tipoVehiculo?: VehicleTypeId;
     nombreCliente: string;
     telefonoCliente: string;
     sedeId: string;
@@ -137,6 +151,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onAddLevel,
   onUpdateLevel,
   onDeleteLevel,
+  onUpsertVehicleTariff,
+  onCreateCustomVehicleTariff,
   onRenewMensualidad,
   onDeleteMensualidad,
   onUpdateGasConfig,
@@ -180,6 +196,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   // Mensualidades form state
   const [menPlaca, setMenPlaca] = useState('');
+  const [menTipoVehiculo, setMenTipoVehiculo] = useState<VehicleTypeId>(
+    db.tarifas_vehiculos.find((v) => v.activo && v.mensualidad_activa)?.id ||
+      db.tarifas_vehiculos[0]?.id ||
+      'MOTO'
+  );
   const [menCliente, setMenCliente] = useState('');
   const [menTel, setMenTel] = useState('');
   const [menSede, setMenSede] = useState('AMBAS');
@@ -292,8 +313,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const gastoRatio =
           t.total_efectivo > 0 ? Math.round((t.total_gastos / t.total_efectivo) * 100) : 0;
 
-        // Regla anti-fraude: si el recaudo promedio por moto cae < 75% de la tarifa ($2.850) o gastos > 18% del efectivo
-        const alertaBajoRecaudo = t.total_salidas_motos >= 10 && ticketPromedio < TARIFA_DIA_COP * 0.75;
+        // Regla anti-fraude: si el recaudo promedio cae < 75% de la tarifa base o gastos > 18% del efectivo
+        const refTariff = getTariffForVehicle(db.tarifas_vehiculos, 'MOTO').valor_dia || 3800;
+        const alertaBajoRecaudo = t.total_salidas_motos >= 10 && ticketPromedio < refTariff * 0.75;
         const alertaGastoAlto = t.total_gastos >= 20000 || gastoRatio > 18;
         const nivelRiesgo =
           alertaBajoRecaudo && alertaGastoAlto
@@ -316,7 +338,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           nivelRiesgo,
         };
       });
-  }, [filteredTurnos, auditDay, auditShift, db.usuarios, db.sedes]);
+  }, [filteredTurnos, auditDay, auditShift, db.usuarios, db.sedes, db.tarifas_vehiculos]);
 
   const chartData = useMemo(
     () =>
@@ -488,15 +510,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
   }, [db.usuarios, empSearch]);
 
+  const selectedMenTariff = getTariffForVehicle(db.tarifas_vehiculos, menTipoVehiculo);
+
   const handleSaveMensualidad = (e: React.FormEvent) => {
     e.preventDefault();
-    const clean = normalizePlaca(menPlaca);
-    if (clean.length < 5) {
-      notify('Ingresa una placa válida.');
+    const clean = normalizeVehicleIdentifier(menPlaca, selectedMenTariff.requiere_placa);
+    const minLen = selectedMenTariff.requiere_placa ? 5 : 3;
+    if (clean.length < minLen) {
+      notify(
+        selectedMenTariff.requiere_placa
+          ? 'Ingresa una placa válida.'
+          : 'Ingresa un código o identificador válido (mín. 3 caracteres).'
+      );
       return;
     }
     onRenewMensualidad({
       placa: clean,
+      tipoVehiculo: selectedMenTariff.id,
       nombreCliente: menCliente || 'Cliente Mensual',
       telefonoCliente: menTel,
       sedeId: menSede,
@@ -507,7 +537,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setMenPlaca('');
     setMenCliente('');
     setMenTel('');
-    notify(`Mensualidad registrada/renovada para ${clean} ($50.000).`);
+    notify(
+      `Mensualidad (${selectedMenTariff.nombre}) registrada/renovada para ${clean} (${formatCOP(
+        selectedMenTariff.valor_mensualidad
+      )}).`
+    );
   };
 
   return (
@@ -580,6 +614,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             { id: 'DASHBOARD' as AdminTab, label: 'KPIs & Ocupación', icon: TrendingUp },
             { id: 'AUDITORIA' as AdminTab, label: 'Auditoría Anti-Fraude', icon: ShieldAlert },
             { id: 'SEDES' as AdminTab, label: 'Sedes y Pisos', icon: Building2 },
+            { id: 'TARIFAS' as AdminTab, label: 'Tarifas y Vehículos', icon: Tag },
             { id: 'EMPLEADOS' as AdminTab, label: 'Colaboradores', icon: Users },
             { id: 'HORARIOS' as AdminTab, label: 'Horarios y Turnos', icon: CalendarDays },
             { id: 'MENSUALIDADES' as AdminTab, label: 'Mensualidades', icon: CreditCard },
@@ -1473,6 +1508,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           />
         )}
 
+        {/* ==================== TAB: TARIFAS Y TIPOS DE VEHÍCULO ==================== */}
+        {tab === 'TARIFAS' && (
+          <TariffsManager
+            tarifas={db.tarifas_vehiculos}
+            onUpsertTariff={onUpsertVehicleTariff}
+            onCreateCustomTariff={onCreateCustomVehicleTariff}
+            onNotify={notify}
+          />
+        )}
+
         {/* ==================== TAB: MENSUALIDADES ==================== */}
         {tab === 'MENSUALIDADES' && (
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
@@ -1481,15 +1526,39 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               className="bg-slate-900 border border-slate-800 rounded-3xl p-5 space-y-3.5 h-fit"
             >
               <h2 className="font-black text-base text-white">
-                Registrar / Renovar Mensualidad ({formatCOP(TARIFA_MENSUALIDAD_COP)})
+                Registrar / Renovar Mensualidad ({formatCOP(selectedMenTariff.valor_mensualidad)})
               </h2>
               <div>
-                <label className="block text-xs font-bold text-slate-400 mb-1">Placa *</label>
+                <label className="block text-xs font-bold text-slate-400 mb-1">
+                  Tipo de Vehículo
+                </label>
+                <select
+                  value={selectedMenTariff.id}
+                  onChange={(e) => setMenTipoVehiculo(e.target.value)}
+                  className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs font-bold"
+                >
+                  {db.tarifas_vehiculos
+                    .filter((v) => v.mensualidad_activa)
+                    .map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.nombre} · {formatCOP(v.valor_mensualidad)} ({v.vigencia_mensualidad_dias}d)
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-400 mb-1">
+                  {selectedMenTariff.requiere_placa ? 'Placa *' : 'Placa / Código *'}
+                </label>
                 <input
                   type="text"
                   value={menPlaca}
-                  onChange={(e) => setMenPlaca(normalizePlaca(e.target.value))}
-                  placeholder="ABC12D"
+                  onChange={(e) =>
+                    setMenPlaca(
+                      normalizeVehicleIdentifier(e.target.value, selectedMenTariff.requiere_placa)
+                    )
+                  }
+                  placeholder={selectedMenTariff.requiere_placa ? 'ABC12D' : 'BICI01'}
                   className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-amber-300 font-mono text-lg font-black uppercase"
                 />
               </div>
@@ -1547,7 +1616,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 type="submit"
                 className="w-full py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs"
               >
-                ACTIVAR / RENOVAR 30 DÍAS
+                ACTIVAR / RENOVAR {selectedMenTariff.vigencia_mensualidad_dias} DÍAS (
+                {formatCOP(selectedMenTariff.valor_mensualidad)})
               </button>
             </form>
 
@@ -1558,14 +1628,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div className="space-y-2.5">
                 {db.mensualidades.map((m) => {
                   const st = checkMensualidadStatus(m.placa, db.mensualidades);
+                  const menTariff = getTariffForVehicle(db.tarifas_vehiculos, m.tipo_vehiculo);
                   return (
                     <div
                       key={m.id}
                       className="bg-slate-950 border border-slate-800 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3"
                     >
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="font-mono font-black text-lg text-white">{m.placa}</span>
+                          <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-300">
+                            {menTariff.nombre}
+                          </span>
                           <span
                             className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
                               st.status === 'ACTIVA'
@@ -1593,6 +1667,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           onClick={() => {
                             onRenewMensualidad({
                               placa: m.placa,
+                              tipoVehiculo: m.tipo_vehiculo,
                               nombreCliente: m.nombre_cliente,
                               telefonoCliente: m.telefono_cliente,
                               sedeId: m.sede_id,
@@ -1600,12 +1675,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               turnoId: null,
                               usuarioId: admin.id,
                             });
-                            notify(`Renovada mensualidad ${m.placa} (+30 días).`);
+                            notify(
+                              `Renovada mensualidad ${m.placa} (+${menTariff.vigencia_mensualidad_dias} días).`
+                            );
                           }}
                           className="px-3 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 text-xs font-bold flex items-center gap-1"
                         >
-                          <RefreshCw className="w-3 h-3" />
-                          +30d
+                          <RefreshCw className="w-3 h-3" />+{menTariff.vigencia_mensualidad_dias}d
                         </button>
                         <button
                           type="button"
