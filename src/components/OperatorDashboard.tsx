@@ -1,22 +1,24 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  ArrowDownToLine,
-  ArrowUpFromLine,
   BadgeCheck,
   Banknote,
+  Bike,
   Camera,
   CheckCircle2,
   ClipboardCheck,
+  Eye,
+  EyeOff,
   HardHat,
   LogOut,
   Printer,
   QrCode,
   Receipt,
   RefreshCw,
-  Search,
   Smartphone,
   Wallet,
+  X,
+  ZoomIn,
 } from 'lucide-react';
 import {
   TARIFA_DIA_COP,
@@ -41,7 +43,7 @@ import {
 import { ThermalTicketModal } from './ThermalTicketModal';
 import { QrScannerModal } from './QrScannerModal';
 
-type OperatorTab = 'ENTRADA' | 'SALIDA' | 'GASTOS' | 'CIERRE';
+type OperatorTab = 'OPERACION' | 'GASTOS' | 'CIERRE';
 
 interface OperatorDashboardProps {
   operador: Usuario;
@@ -67,6 +69,10 @@ interface OperatorDashboardProps {
     turnoId: string;
     usuarioId: string;
   }) => { ok: boolean; error?: string; ticket?: Ticket };
+  onUpdateExitPaymentMethod: (
+    ticketId: string,
+    newMethod: PaymentMethod
+  ) => { ok: boolean; ticket?: Ticket };
   onRenewMensualidad: (params: {
     placa: string;
     nombreCliente: string;
@@ -99,15 +105,16 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
   gastos,
   onRegisterEntry,
   onRegisterExit,
+  onUpdateExitPaymentMethod,
   onRenewMensualidad,
   onRegisterExpense,
   onCloseShift,
   onLogout,
 }) => {
-  const [tab, setTab] = useState<OperatorTab>('ENTRADA');
+  const [tab, setTab] = useState<OperatorTab>('OPERACION');
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // --- ENTRADA STATE ---
+  // --- OPERACIÓN UNIFICADA (ENTRADA / SALIDA AUTOMÁTICA) ---
   const [placa, setPlaca] = useState('');
   const [selectedPisoId, setSelectedPisoId] = useState<string>(pisos[0]?.id || '');
   const [cascos, setCascos] = useState<0 | 1 | 2>(0);
@@ -115,11 +122,17 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
   const [printedTicket, setPrintedTicket] = useState<Ticket | null>(null);
   const helmetInputRef = useRef<HTMLInputElement | null>(null);
 
-  // --- SALIDA STATE ---
-  const [searchQuery, setSearchQuery] = useState('');
+  // --- DETECCIÓN DE SALIDA / QR ---
   const [showQrScanner, setShowQrScanner] = useState(false);
   const [selectedExitTicketId, setSelectedExitTicketId] = useState<string | null>(null);
+  const [exitViaQr, setExitViaQr] = useState(false);
   const [cascosEntregadosCheck, setCascosEntregadosCheck] = useState(false);
+  const [showHelmetPhoto, setShowHelmetPhoto] = useState(false);
+  const [zoomHelmetUrl, setZoomHelmetUrl] = useState<string | null>(null);
+  const [quickConfirmedExit, setQuickConfirmedExit] = useState<{
+    ticket: Ticket;
+    duracion: string;
+  } | null>(null);
 
   // --- GASTOS STATE ---
   const [gastoConcepto, setGastoConcepto] = useState('');
@@ -164,36 +177,54 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
     [gastos, turno.id]
   );
 
-  // Ticket seleccionado para salida
-  const selectedExitTicket = useMemo(
-    () => activeSedeTickets.find((t) => t.id === selectedExitTicketId) || null,
-    [activeSedeTickets, selectedExitTicketId]
-  );
+  const cleanPlaca = normalizePlaca(placa);
+
+  // Detección automática: si la placa ya está adentro (o vino por QR/lista), pasa directo a Salida
+  const matchedActiveTicket = useMemo(() => {
+    if (selectedExitTicketId) {
+      return activeSedeTickets.find((t) => t.id === selectedExitTicketId) || null;
+    }
+    if (cleanPlaca.length >= 5) {
+      return activeSedeTickets.find((t) => normalizePlaca(t.placa) === cleanPlaca) || null;
+    }
+    return null;
+  }, [activeSedeTickets, selectedExitTicketId, cleanPlaca]);
+
+  const activeInOtherSede = useMemo(() => {
+    if (matchedActiveTicket || cleanPlaca.length < 5) return null;
+    return (
+      tickets.find(
+        (t) =>
+          t.estado === 'ACTIVO' &&
+          t.sede_id !== sede.id &&
+          normalizePlaca(t.placa) === cleanPlaca
+      ) || null
+    );
+  }, [matchedActiveTicket, tickets, sede.id, cleanPlaca]);
 
   const exitCharge = useMemo(() => {
-    if (!selectedExitTicket) return null;
-    const mCheck = checkMensualidadStatus(selectedExitTicket.placa, mensualidades);
+    if (!matchedActiveTicket) return null;
+    const mCheck = checkMensualidadStatus(matchedActiveTicket.placa, mensualidades);
     const isMensual =
-      selectedExitTicket.es_mensualidad ||
+      matchedActiveTicket.es_mensualidad ||
       mCheck.status === 'ACTIVA' ||
       mCheck.status === 'POR_VENCER';
     return {
-      ...calculateExitCharge(selectedExitTicket.fecha_entrada, isMensual),
+      ...calculateExitCharge(matchedActiveTicket.fecha_entrada, isMensual),
       isMensual,
     };
-  }, [selectedExitTicket, mensualidades]);
+  }, [matchedActiveTicket, mensualidades]);
 
-  // Filtrado de tickets activos para salida
+  // Lista inferior de motos adentro filtrada automáticamente por lo que escribes en Placa
   const filteredActiveTickets = useMemo(() => {
-    const q = normalizePlaca(searchQuery);
-    if (!q) return activeSedeTickets;
+    if (!cleanPlaca) return activeSedeTickets;
     return activeSedeTickets.filter(
       (t) =>
-        normalizePlaca(t.placa).includes(q) ||
-        t.id.toUpperCase().includes(q) ||
-        t.consecutivo.toUpperCase().includes(q)
+        normalizePlaca(t.placa).includes(cleanPlaca) ||
+        t.id.toUpperCase().includes(cleanPlaca) ||
+        t.consecutivo.toUpperCase().includes(cleanPlaca)
     );
-  }, [activeSedeTickets, searchQuery]);
+  }, [activeSedeTickets, cleanPlaca]);
 
   // Handlers
   const handleHelmetPhotoChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -238,6 +269,29 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
     );
   };
 
+  const handlePlacaChange = (raw: string) => {
+    const next = normalizePlaca(raw);
+    setPlaca(next);
+    setSelectedExitTicketId(null);
+    setExitViaQr(false);
+    setQuickConfirmedExit(null);
+    setShowHelmetPhoto(false);
+    if (next.length >= 5) {
+      const found = activeSedeTickets.find((t) => normalizePlaca(t.placa) === next);
+      setCascosEntregadosCheck(found ? found.cantidad_cascos === 0 : false);
+    } else {
+      setCascosEntregadosCheck(false);
+    }
+  };
+
+  const handleClearPlaca = () => {
+    setPlaca('');
+    setSelectedExitTicketId(null);
+    setExitViaQr(false);
+    setShowHelmetPhoto(false);
+    setCascosEntregadosCheck(false);
+  };
+
   const handleCreateEntry = () => {
     const res = onRegisterEntry({
       placa,
@@ -258,7 +312,8 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
     setPlaca('');
     setCascos(0);
     setFotoCascos(null);
-    showToast('ok', `Ingreso ${res.ticket.placa} guardado (${res.ticket.consecutivo}).`);
+    setQuickConfirmedExit(null);
+    showToast('ok', `Entrada ${res.ticket.placa} registrada (${res.ticket.consecutivo}).`);
   };
 
   const handleQrDecoded = (decoded: string) => {
@@ -281,24 +336,69 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
         normalizePlaca(t.placa) === normalizePlaca(targetId)
     );
 
-    if (match) {
-      setSelectedExitTicketId(match.id);
-      setCascosEntregadosCheck(match.cantidad_cascos === 0);
-      showToast('ok', `Ticket ${match.placa} cargado por QR.`);
-    } else {
+    if (!match) {
       showToast('err', `No se encontró moto activa para el QR escaneado (${targetId}).`);
+      return;
     }
+
+    // Si NO tiene cascos: confirmar salida automáticamente al escanear el QR
+    if (match.cantidad_cascos === 0) {
+      const mCheck = checkMensualidadStatus(match.placa, mensualidades);
+      const isMensual =
+        match.es_mensualidad ||
+        mCheck.status === 'ACTIVA' ||
+        mCheck.status === 'POR_VENCER';
+      const charge = calculateExitCharge(match.fecha_entrada, isMensual);
+
+      const res = onRegisterExit({
+        ticketId: match.id,
+        metodoPago: isMensual ? 'MENSUALIDAD' : 'EFECTIVO',
+        cascosEntregados: true,
+        turnoId: turno.id,
+        usuarioId: operador.id,
+      });
+
+      if (!res.ok || !res.ticket) {
+        showToast('err', res.error || 'No se pudo confirmar la salida por QR.');
+        return;
+      }
+
+      setQuickConfirmedExit({ ticket: res.ticket, duracion: charge.textoDuracion });
+      handleClearPlaca();
+      showToast('ok', `Salida confirmada · ${res.ticket.placa} (sin cascos).`);
+      return;
+    }
+
+    // Si SÍ tiene cascos: abrir flujo de salida con alerta y botón para ver foto
+    setQuickConfirmedExit(null);
+    setPlaca(match.placa);
+    setSelectedExitTicketId(match.id);
+    setExitViaQr(true);
+    setCascosEntregadosCheck(false);
+    setShowHelmetPhoto(false);
+    showToast(
+      'ok',
+      `Salida detectada: ${match.placa} tiene ${match.cantidad_cascos} casco${
+        match.cantidad_cascos > 1 ? 's' : ''
+      }.`
+    );
   };
 
   const handleSelectExitTicket = (t: Ticket) => {
+    setQuickConfirmedExit(null);
+    setPlaca(t.placa);
     setSelectedExitTicketId(t.id);
+    setExitViaQr(false);
     setCascosEntregadosCheck(t.cantidad_cascos === 0);
+    setShowHelmetPhoto(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const handleConfirmExit = (metodoPago: PaymentMethod | 'MENSUALIDAD') => {
-    if (!selectedExitTicket) return;
+    if (!matchedActiveTicket || !exitCharge) return;
+    const duracion = exitCharge.textoDuracion;
     const res = onRegisterExit({
-      ticketId: selectedExitTicket.id,
+      ticketId: matchedActiveTicket.id,
       metodoPago,
       cascosEntregados: cascosEntregadosCheck,
       turnoId: turno.id,
@@ -310,17 +410,25 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
       return;
     }
 
+    setQuickConfirmedExit({ ticket: res.ticket, duracion });
     showToast(
       'ok',
-      `Salida ${res.ticket.placa} cerrada · ${
+      `Salida confirmada · ${res.ticket.placa} · ${
         res.ticket.valor_cobrado === 0
           ? 'MENSUALIDAD ($0)'
           : `${formatCOP(res.ticket.valor_cobrado)} (${res.ticket.metodo_pago})`
       }`
     );
-    setSelectedExitTicketId(null);
-    setSearchQuery('');
-    setCascosEntregadosCheck(false);
+    handleClearPlaca();
+  };
+
+  const handleSwitchQuickPayment = (newMethod: PaymentMethod) => {
+    if (!quickConfirmedExit) return;
+    const res = onUpdateExitPaymentMethod(quickConfirmedExit.ticket.id, newMethod);
+    if (res.ok && res.ticket) {
+      setQuickConfirmedExit({ ...quickConfirmedExit, ticket: res.ticket });
+      showToast('ok', `Pago actualizado a ${newMethod} para ${res.ticket.placa}.`);
+    }
   };
 
   const handleSubmitExpense = (e: React.FormEvent) => {
@@ -411,41 +519,152 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
 
       {/* Main Content Container */}
       <main className="max-w-lg mx-auto px-4 pt-4">
-        {/* ==================== TAB 1: ENTRADA ULTRA-RÁPIDA ==================== */}
-        {tab === 'ENTRADA' && (
+        {/* ==================== TAB 1: OPERACIÓN AUTOMÁTICA (ENTRADA / SALIDA) ==================== */}
+        {tab === 'OPERACION' && (
           <div className="space-y-4">
-            {/* Input Placa Gigante */}
-            <div className="bg-slate-900 border border-slate-800 rounded-3xl p-4">
-              <label className="block text-xs font-bold uppercase tracking-wider text-slate-400 mb-2">
-                Placa de la Moto
-              </label>
-              <input
-                type="text"
-                value={placa}
-                onChange={(e) => setPlaca(normalizePlaca(e.target.value))}
-                placeholder="ABC12D"
-                autoCapitalize="characters"
-                autoComplete="off"
-                className="w-full text-center text-4xl font-black tracking-[0.2em] uppercase py-4 rounded-2xl bg-amber-300 text-slate-950 placeholder:text-slate-950/30 border-4 border-slate-950 shadow-inner focus:outline-none focus:ring-4 focus:ring-emerald-400/50"
-              />
+            {/* Botón Principal de Escaneo QR */}
+            <button
+              type="button"
+              onClick={() => setShowQrScanner(true)}
+              className="w-full py-4 rounded-2xl bg-sky-500 hover:bg-sky-400 active:scale-[0.98] text-slate-950 font-black text-base flex items-center justify-center gap-2.5 shadow-lg shadow-sky-500/20 transition"
+            >
+              <QrCode className="w-6 h-6" />
+              ESCANEAR QR DEL TIQUETE
+            </button>
 
-              {/* Validación automática de Mensualidad */}
-              {mensualidadCheck.status === 'ACTIVA' && mensualidadCheck.mensualidad && (
-                <div className="mt-3 rounded-2xl bg-emerald-500/15 border border-emerald-400/50 p-3 flex items-center gap-2.5">
-                  <BadgeCheck className="w-6 h-6 text-emerald-400 shrink-0" />
-                  <div>
-                    <div className="text-sm font-black text-emerald-300">
-                      Mensualidad activa - Vence en {mensualidadCheck.diasRestantes} días
-                    </div>
-                    <div className="text-xs text-emerald-200/80">
-                      {mensualidadCheck.mensualidad.nombre_cliente} · Salida $0
+            {/* Tarjeta de Salida Confirmada Automáticamente (QR sin cascos o salida recién cerrada) */}
+            {quickConfirmedExit && (
+              <div className="bg-emerald-950/60 border-2 border-emerald-400 rounded-3xl p-4 space-y-3 shadow-xl">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <CheckCircle2 className="w-8 h-8 text-emerald-400 shrink-0" />
+                    <div>
+                      <div className="text-xs font-black uppercase tracking-wider text-emerald-300">
+                        Salida Confirmada
+                      </div>
+                      <div className="text-2xl font-black tracking-widest text-white font-mono">
+                        {quickConfirmedExit.ticket.placa}
+                      </div>
                     </div>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => setQuickConfirmedExit(null)}
+                    className="px-3 py-1.5 rounded-xl bg-emerald-500 text-slate-950 font-black text-xs"
+                  >
+                    Listo
+                  </button>
+                </div>
+
+                <div className="bg-slate-950/80 border border-emerald-500/30 rounded-2xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div>
+                    <span className="text-slate-400">
+                      {quickConfirmedExit.ticket.cantidad_cascos === 0
+                        ? 'Sin cascos · '
+                        : `${quickConfirmedExit.ticket.cantidad_cascos} casco(s) entregados · `}
+                      Tiempo: <strong className="text-white">{quickConfirmedExit.duracion}</strong>
+                    </span>
+                    <div className="text-base font-black text-emerald-400 mt-0.5">
+                      {quickConfirmedExit.ticket.valor_cobrado === 0
+                        ? 'MENSUALIDAD ($0)'
+                        : `${formatCOP(quickConfirmedExit.ticket.valor_cobrado)} · ${
+                            quickConfirmedExit.ticket.metodo_pago
+                          }`}
+                    </div>
+                  </div>
+
+                  {quickConfirmedExit.ticket.valor_cobrado > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleSwitchQuickPayment(
+                          quickConfirmedExit.ticket.metodo_pago === 'EFECTIVO'
+                            ? 'TRANSFERENCIA'
+                            : 'EFECTIVO'
+                        )
+                      }
+                      className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white font-bold text-xs"
+                    >
+                      Cambiar a{' '}
+                      {quickConfirmedExit.ticket.metodo_pago === 'EFECTIVO'
+                        ? 'Transferencia'
+                        : 'Efectivo'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Input Único Inteligente de Placa */}
+            <div className="bg-slate-900 border border-slate-800 rounded-3xl p-4">
+              <div className="flex items-center justify-between mb-2 gap-2">
+                <label className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                  Placa de la Moto
+                </label>
+                {matchedActiveTicket ? (
+                  <span className="text-[11px] font-black px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                    YA ESTÁ ADENTRO → SALIDA
+                  </span>
+                ) : cleanPlaca.length >= 5 ? (
+                  <span className="text-[11px] font-black px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                    PRIMERA VEZ → ENTRADA
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-slate-500">
+                    Detecta Entrada o Salida automático
+                  </span>
+                )}
+              </div>
+
+              <div className="relative">
+                <input
+                  type="text"
+                  value={placa}
+                  onChange={(e) => handlePlacaChange(e.target.value)}
+                  placeholder="ABC12D"
+                  autoCapitalize="characters"
+                  autoComplete="off"
+                  className="w-full text-center text-4xl font-black tracking-[0.2em] uppercase py-4 px-10 rounded-2xl bg-amber-300 text-slate-950 placeholder:text-slate-950/30 border-4 border-slate-950 shadow-inner focus:outline-none focus:ring-4 focus:ring-emerald-400/50"
+                />
+                {placa && (
+                  <button
+                    type="button"
+                    onClick={handleClearPlaca}
+                    title="Limpiar placa"
+                    className="absolute right-3 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-slate-950/20 hover:bg-slate-950/35 text-slate-950 flex items-center justify-center"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+
+              {activeInOtherSede && (
+                <div className="mt-3 rounded-2xl bg-amber-500/15 border border-amber-400/50 p-3 text-xs text-amber-200">
+                  La placa <strong>{activeInOtherSede.placa}</strong> tiene un ticket activo en{' '}
+                  <strong>otra sede</strong> ({activeInOtherSede.consecutivo}).
                 </div>
               )}
 
-              {(mensualidadCheck.status === 'POR_VENCER' ||
-                mensualidadCheck.status === 'VENCIDA') &&
+              {/* Validación automática de Mensualidad (solo en modo entrada) */}
+              {!matchedActiveTicket &&
+                mensualidadCheck.status === 'ACTIVA' &&
+                mensualidadCheck.mensualidad && (
+                  <div className="mt-3 rounded-2xl bg-emerald-500/15 border border-emerald-400/50 p-3 flex items-center gap-2.5">
+                    <BadgeCheck className="w-6 h-6 text-emerald-400 shrink-0" />
+                    <div>
+                      <div className="text-sm font-black text-emerald-300">
+                        Mensualidad activa - Vence en {mensualidadCheck.diasRestantes} días
+                      </div>
+                      <div className="text-xs text-emerald-200/80">
+                        {mensualidadCheck.mensualidad.nombre_cliente} · Salida $0
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+              {!matchedActiveTicket &&
+                (mensualidadCheck.status === 'POR_VENCER' ||
+                  mensualidadCheck.status === 'VENCIDA') &&
                 mensualidadCheck.mensualidad && (
                   <div
                     className={`mt-3 rounded-2xl p-3.5 border ${
@@ -457,13 +676,17 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                     <div className="flex items-start gap-2 mb-2.5">
                       <AlertTriangle
                         className={`w-5 h-5 shrink-0 mt-0.5 ${
-                          mensualidadCheck.status === 'VENCIDA' ? 'text-rose-400' : 'text-amber-400'
+                          mensualidadCheck.status === 'VENCIDA'
+                            ? 'text-rose-400'
+                            : 'text-amber-400'
                         }`}
                       />
                       <div>
                         <div className="text-sm font-black text-white">
                           {mensualidadCheck.status === 'VENCIDA'
-                            ? `Mensualidad VENCIDA hace ${Math.abs(mensualidadCheck.diasRestantes)} días`
+                            ? `Mensualidad VENCIDA hace ${Math.abs(
+                                mensualidadCheck.diasRestantes
+                              )} días`
                             : `Mensualidad próxima a vencer (${mensualidadCheck.diasRestantes} día${
                                 mensualidadCheck.diasRestantes === 1 ? '' : 's'
                               })`}
@@ -495,227 +718,59 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                   </div>
                 )}
 
-              {/* Placas demo rápidas para probar mensualidades */}
-              <div className="mt-2.5 flex items-center justify-between text-[11px] text-slate-400">
-                <span>Probar mensualidad:</span>
-                <div className="flex gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setPlaca('ABC12D')}
-                    className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-mono font-bold"
-                  >
-                    ABC12D
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPlaca('XYZ98F')}
-                    className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 font-mono font-bold"
-                  >
-                    XYZ98F
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPlaca('MNO45G')}
-                    className="px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 font-mono font-bold"
-                  >
-                    MNO45G
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* Selector Rápido de Piso / Sótano */}
-            <div className="bg-slate-900 border border-slate-800 rounded-3xl p-4">
-              <label className="block text-xs font-bold uppercase tracking-wider text-slate-400 mb-2.5">
-                Ubicación (Piso / Sótano)
-              </label>
-              <div className={`grid gap-3 ${pisos.length <= 1 ? 'grid-cols-1' : 'grid-cols-2'}`}>
-                {pisos.map((piso) => {
-                  const used = pisoOccupancy[piso.id] || 0;
-                  const pct = Math.round((used / piso.capacidad) * 100);
-                  const active = selectedPisoId === piso.id;
-                  const isSotano = piso.tipo === 'SOTANO';
-                  return (
-                    <button
-                      key={piso.id}
-                      type="button"
-                      onClick={() => setSelectedPisoId(piso.id)}
-                      className={`p-3.5 rounded-2xl border-2 text-left transition active:scale-95 ${
-                        active
-                          ? 'border-emerald-400 bg-emerald-500/15'
-                          : 'border-slate-800 bg-slate-950'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2 mb-1">
-                        <div className="flex items-center gap-2">
-                          <span
-                            className={`px-2 py-0.5 rounded-lg font-mono text-xs font-black ${
-                              isSotano
-                                ? 'bg-amber-500/20 text-amber-300'
-                                : 'bg-emerald-500/20 text-emerald-300'
-                            }`}
-                          >
-                            {piso.codigo || `P${piso.numero}`}
-                          </span>
-                          <span className="text-base sm:text-lg font-black text-white">
-                            {piso.nombre}
-                          </span>
-                        </div>
-                        <span
-                          className={`text-xs font-bold px-2 py-0.5 rounded-full ${
-                            pct >= 90
-                              ? 'bg-rose-500/20 text-rose-300'
-                              : 'bg-slate-800 text-slate-300'
-                          }`}
-                        >
-                          {used}/{piso.capacidad}
-                        </span>
-                      </div>
-                      <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
-                        <div
-                          className={`h-full rounded-full ${
-                            pct >= 90 ? 'bg-rose-500' : pct >= 70 ? 'bg-amber-400' : 'bg-emerald-400'
-                          }`}
-                          style={{ width: `${Math.min(100, pct)}%` }}
-                        />
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Módulo de Cascos + Cámara */}
-            <div className="bg-slate-900 border border-slate-800 rounded-3xl p-4">
-              <div className="flex items-center justify-between mb-2.5">
-                <label className="text-xs font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-                  <HardHat className="w-4 h-4 text-amber-400" />
-                  Cascos Recibidos
-                </label>
-                {cascos > 0 && (
-                  <span className="text-[11px] font-bold text-amber-300">
-                    Foto de evidencia habilitada
-                  </span>
-                )}
-              </div>
-
-              <div className="grid grid-cols-3 gap-2.5">
-                {([0, 1, 2] as const).map((qty) => (
-                  <button
-                    key={qty}
-                    type="button"
-                    onClick={() => {
-                      setCascos(qty);
-                      if (qty === 0) setFotoCascos(null);
-                    }}
-                    className={`py-4 rounded-2xl border-2 font-black text-xl transition active:scale-95 ${
-                      cascos === qty
-                        ? 'border-amber-400 bg-amber-500/20 text-amber-300'
-                        : 'border-slate-800 bg-slate-950 text-slate-400'
-                    }`}
-                  >
-                    {qty} {qty === 1 ? 'Casco' : 'Cascos'}
-                  </button>
-                ))}
-              </div>
-
-              {cascos > 0 && (
-                <div className="mt-3">
-                  <input
-                    ref={helmetInputRef}
-                    type="file"
-                    accept="image/*"
-                    capture="environment"
-                    onChange={handleHelmetPhotoChange}
-                    className="hidden"
-                  />
-                  {fotoCascos ? (
-                    <div className="relative rounded-2xl overflow-hidden border border-emerald-500/50">
-                      <img
-                        src={fotoCascos}
-                        alt="Evidencia de cascos"
-                        className="w-full h-40 object-cover"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => helmetInputRef.current?.click()}
-                        className="absolute bottom-2 right-2 px-3 py-1.5 rounded-xl bg-slate-950/90 text-white text-xs font-bold flex items-center gap-1.5 border border-slate-700"
-                      >
-                        <Camera className="w-4 h-4 text-amber-400" />
-                        Retomar Foto
-                      </button>
-                    </div>
-                  ) : (
+              {!matchedActiveTicket && (
+                <div className="mt-2.5 flex items-center justify-between text-[11px] text-slate-400">
+                  <span>Probar mensualidad:</span>
+                  <div className="flex gap-1.5">
                     <button
                       type="button"
-                      onClick={() => helmetInputRef.current?.click()}
-                      className="w-full py-4 rounded-2xl border-2 border-dashed border-amber-400/60 bg-amber-500/10 hover:bg-amber-500/15 text-amber-300 font-black text-sm flex items-center justify-center gap-2 active:scale-98"
+                      onClick={() => handlePlacaChange('ABC12D')}
+                      className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-mono font-bold"
                     >
-                      <Camera className="w-5 h-5" />
-                      TOMAR FOTO DE {cascos} CASCO{cascos > 1 ? 'S' : ''}
+                      ABC12D
                     </button>
-                  )}
+                    <button
+                      type="button"
+                      onClick={() => handlePlacaChange('XYZ98F')}
+                      className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 font-mono font-bold"
+                    >
+                      XYZ98F
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handlePlacaChange('MNO45G')}
+                      className="px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 font-mono font-bold"
+                    >
+                      MNO45G
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
 
-            {/* Botón Principal: Registrar e Imprimir */}
-            <button
-              type="button"
-              onClick={handleCreateEntry}
-              className="w-full py-5 rounded-3xl bg-emerald-500 hover:bg-emerald-400 active:scale-[0.98] text-slate-950 font-black text-lg shadow-xl shadow-emerald-500/25 flex items-center justify-center gap-2.5 transition"
-            >
-              <Printer className="w-6 h-6" />
-              REGISTRAR E IMPRIMIR (58mm)
-            </button>
-          </div>
-        )}
-
-        {/* ==================== TAB 2: REGISTRO DE SALIDA ==================== */}
-        {tab === 'SALIDA' && (
-          <div className="space-y-4">
-            {/* Barra de Escaneo QR y Búsqueda */}
-            <div className="grid grid-cols-1 gap-2.5">
-              <button
-                type="button"
-                onClick={() => setShowQrScanner(true)}
-                className="w-full py-4 rounded-2xl bg-sky-500 hover:bg-sky-400 active:scale-[0.98] text-slate-950 font-black text-base flex items-center justify-center gap-2.5 shadow-lg shadow-sky-500/20"
-              >
-                <QrCode className="w-6 h-6" />
-                ESCANEAR QR DEL TIQUETE
-              </button>
-
-              <div className="relative">
-                <Search className="w-5 h-5 text-slate-400 absolute left-4 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Buscar por placa o consecutivo..."
-                  className="w-full pl-12 pr-4 py-3.5 rounded-2xl bg-slate-900 border border-slate-700 text-white font-bold uppercase placeholder:normal-case placeholder:font-normal focus:outline-none focus:border-emerald-400"
-                />
-              </div>
-            </div>
-
-            {/* Detalle del Ticket Seleccionado para Liquidar */}
-            {selectedExitTicket && exitCharge && (
-              <div className="bg-slate-900 border-2 border-emerald-500/60 rounded-3xl p-4 space-y-4 shadow-2xl">
-                <div className="flex items-start justify-between">
+            {/* ==================== FLUJO AUTOMÁTICO A: SALIDA DETECTADA ==================== */}
+            {matchedActiveTicket && exitCharge ? (
+              <div className="bg-slate-900 border-2 border-amber-400/70 rounded-3xl p-4 space-y-4 shadow-2xl">
+                <div className="flex items-start justify-between gap-2">
                   <div>
-                    <span className="text-[11px] font-bold text-slate-400 uppercase">
-                      {selectedExitTicket.consecutivo} ·{' '}
-                      {pisos.find((p) => p.id === selectedExitTicket.piso_id)?.nombre}
+                    <span className="inline-block text-[10px] font-black uppercase px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 mb-1">
+                      {exitViaQr ? 'QR ESCANEADO · SALIDA' : 'MOTO EN PARQUEADERO · SALIDA'}
                     </span>
-                    <div className="text-3xl font-black tracking-widest text-amber-300">
-                      {selectedExitTicket.placa}
+                    <h2 className="text-lg sm:text-xl font-black text-white">
+                      ¿Quieres darle salida a{' '}
+                      <span className="text-amber-300 font-mono">{matchedActiveTicket.placa}</span>?
+                    </h2>
+                    <div className="text-xs text-slate-400 mt-0.5">
+                      {matchedActiveTicket.consecutivo} ·{' '}
+                      {pisos.find((p) => p.id === matchedActiveTicket.piso_id)?.nombre}
                     </div>
                   </div>
                   <button
                     type="button"
-                    onClick={() => setSelectedExitTicketId(null)}
-                    className="text-xs font-bold text-slate-400 px-3 py-1.5 rounded-xl bg-slate-800"
+                    onClick={handleClearPlaca}
+                    className="text-xs font-bold text-slate-300 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 shrink-0"
                   >
-                    Cambiar
+                    Cancelar
                   </button>
                 </div>
 
@@ -723,7 +778,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                   <div className="bg-slate-950 rounded-2xl p-2.5 border border-slate-800">
                     <div className="text-[10px] text-slate-400">Entrada</div>
                     <div className="text-xs font-bold text-white mt-0.5">
-                      {formatTimeOnly(selectedExitTicket.fecha_entrada)}
+                      {formatTimeOnly(matchedActiveTicket.fecha_entrada)}
                     </div>
                   </div>
                   <div className="bg-slate-950 rounded-2xl p-2.5 border border-slate-800">
@@ -740,25 +795,63 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                   </div>
                 </div>
 
-                {/* Verificación OBLIGATORIA de Cascos */}
-                {selectedExitTicket.cantidad_cascos > 0 && (
-                  <div className="rounded-2xl bg-amber-500/10 border-2 border-amber-400/60 p-3 space-y-2.5">
-                    <div className="flex items-center gap-2 text-amber-300 font-black text-sm">
-                      <HardHat className="w-5 h-5" />
-                      ENTREGAR {selectedExitTicket.cantidad_cascos} CASCO
-                      {selectedExitTicket.cantidad_cascos > 1 ? 'S' : ''}
+                {/* Recordatorio de Cascos + Ver Foto bajo demanda */}
+                {matchedActiveTicket.cantidad_cascos > 0 ? (
+                  <div className="rounded-2xl bg-amber-500/15 border-2 border-amber-400/70 p-3.5 space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2 text-amber-200 font-black text-sm">
+                        <HardHat className="w-5 h-5 text-amber-400 shrink-0" />
+                        <span>
+                          Recuerda: tiene {matchedActiveTicket.cantidad_cascos} casco
+                          {matchedActiveTicket.cantidad_cascos > 1 ? 's' : ''}
+                        </span>
+                      </div>
+                      {matchedActiveTicket.foto_cascos_url && (
+                        <button
+                          type="button"
+                          onClick={() => setShowHelmetPhoto((v) => !v)}
+                          className="px-3 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-xs flex items-center gap-1.5 shrink-0"
+                        >
+                          {showHelmetPhoto ? (
+                            <>
+                              <EyeOff className="w-3.5 h-3.5" />
+                              Ocultar foto
+                            </>
+                          ) : (
+                            <>
+                              <Eye className="w-3.5 h-3.5" />
+                              ¿Ver foto?
+                            </>
+                          )}
+                        </button>
+                      )}
                     </div>
-                    {selectedExitTicket.foto_cascos_url ? (
-                      <img
-                        src={selectedExitTicket.foto_cascos_url}
-                        alt="Evidencia cascos"
-                        className="w-full h-44 object-cover rounded-xl border border-slate-700"
-                      />
-                    ) : (
+
+                    {showHelmetPhoto && matchedActiveTicket.foto_cascos_url && (
+                      <div className="relative">
+                        <img
+                          src={matchedActiveTicket.foto_cascos_url}
+                          alt="Evidencia cascos"
+                          onClick={() => setZoomHelmetUrl(matchedActiveTicket.foto_cascos_url)}
+                          className="w-full h-48 object-cover rounded-xl border border-amber-400/50 cursor-pointer"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setZoomHelmetUrl(matchedActiveTicket.foto_cascos_url)}
+                          className="absolute bottom-2 right-2 px-2.5 py-1 rounded-lg bg-slate-950/85 text-white text-[11px] font-bold flex items-center gap-1"
+                        >
+                          <ZoomIn className="w-3.5 h-3.5 text-amber-400" />
+                          Ampliar
+                        </button>
+                      </div>
+                    )}
+
+                    {!matchedActiveTicket.foto_cascos_url && (
                       <div className="text-xs text-amber-200/80 bg-slate-950/60 rounded-xl p-2.5">
                         Registrado sin fotografía adjunta.
                       </div>
                     )}
+
                     <label className="flex items-center gap-3 p-3 rounded-xl bg-slate-950 border border-slate-700 cursor-pointer select-none">
                       <input
                         type="checkbox"
@@ -770,6 +863,11 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                         Cascos entregados al cliente (obligatorio)
                       </span>
                     </label>
+                  </div>
+                ) : (
+                  <div className="rounded-2xl bg-emerald-500/10 border border-emerald-500/40 p-3 flex items-center gap-2 text-xs font-bold text-emerald-300">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    Sin cascos registrados · Salida directa
                   </div>
                 )}
 
@@ -787,11 +885,11 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                   </div>
                 </div>
 
-                {/* Botones Grandes de Pago */}
+                {/* Botones Grandes de Salida */}
                 {exitCharge.isMensual ? (
                   <button
                     type="button"
-                    disabled={selectedExitTicket.cantidad_cascos > 0 && !cascosEntregadosCheck}
+                    disabled={matchedActiveTicket.cantidad_cascos > 0 && !cascosEntregadosCheck}
                     onClick={() => handleConfirmExit('MENSUALIDAD')}
                     className="w-full py-4 rounded-2xl bg-emerald-500 hover:bg-emerald-400 disabled:bg-slate-700 disabled:text-slate-400 text-slate-950 font-black text-base transition"
                   >
@@ -801,16 +899,16 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                   <div className="grid grid-cols-2 gap-3">
                     <button
                       type="button"
-                      disabled={selectedExitTicket.cantidad_cascos > 0 && !cascosEntregadosCheck}
+                      disabled={matchedActiveTicket.cantidad_cascos > 0 && !cascosEntregadosCheck}
                       onClick={() => handleConfirmExit('EFECTIVO')}
                       className="py-5 rounded-2xl bg-emerald-500 hover:bg-emerald-400 active:scale-95 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 font-black text-base flex flex-col items-center gap-1 transition"
                     >
                       <Banknote className="w-7 h-7" />
-                      EFECTIVO
+                      EFECTIVO · SALIDA
                     </button>
                     <button
                       type="button"
-                      disabled={selectedExitTicket.cantidad_cascos > 0 && !cascosEntregadosCheck}
+                      disabled={matchedActiveTicket.cantidad_cascos > 0 && !cascosEntregadosCheck}
                       onClick={() => handleConfirmExit('TRANSFERENCIA')}
                       className="py-5 rounded-2xl bg-sky-500 hover:bg-sky-400 active:scale-95 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 font-black text-base flex flex-col items-center gap-1 transition"
                     >
@@ -820,61 +918,213 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
                   </div>
                 )}
               </div>
-            )}
-
-            {/* Lista de Motos Activas en la Sede */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between px-1">
-                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                  Motos en {sede.nombre} ({filteredActiveTickets.length})
-                </h3>
-              </div>
-
-              {filteredActiveTickets.length === 0 ? (
-                <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 text-center text-sm text-slate-400">
-                  No hay motos activas que coincidan con la búsqueda.
+            ) : (
+              /* ==================== FLUJO AUTOMÁTICO B: NUEVO INGRESO ==================== */
+              <>
+                {/* Selector Rápido de Piso / Sótano */}
+                <div className="bg-slate-900 border border-slate-800 rounded-3xl p-4">
+                  <label className="block text-xs font-bold uppercase tracking-wider text-slate-400 mb-2.5">
+                    Ubicación (Piso / Sótano)
+                  </label>
+                  <div className={`grid gap-3 ${pisos.length <= 1 ? 'grid-cols-1' : 'grid-cols-2'}`}>
+                    {pisos.map((piso) => {
+                      const used = pisoOccupancy[piso.id] || 0;
+                      const pct = Math.round((used / piso.capacidad) * 100);
+                      const active = selectedPisoId === piso.id;
+                      const isSotano = piso.tipo === 'SOTANO';
+                      return (
+                        <button
+                          key={piso.id}
+                          type="button"
+                          onClick={() => setSelectedPisoId(piso.id)}
+                          className={`p-3.5 rounded-2xl border-2 text-left transition active:scale-95 ${
+                            active
+                              ? 'border-emerald-400 bg-emerald-500/15'
+                              : 'border-slate-800 bg-slate-950'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <div className="flex items-center gap-2">
+                              <span
+                                className={`px-2 py-0.5 rounded-lg font-mono text-xs font-black ${
+                                  isSotano
+                                    ? 'bg-amber-500/20 text-amber-300'
+                                    : 'bg-emerald-500/20 text-emerald-300'
+                                }`}
+                              >
+                                {piso.codigo || `P${piso.numero}`}
+                              </span>
+                              <span className="text-base sm:text-lg font-black text-white">
+                                {piso.nombre}
+                              </span>
+                            </div>
+                            <span
+                              className={`text-xs font-bold px-2 py-0.5 rounded-full ${
+                                pct >= 90
+                                  ? 'bg-rose-500/20 text-rose-300'
+                                  : 'bg-slate-800 text-slate-300'
+                              }`}
+                            >
+                              {used}/{piso.capacidad}
+                            </span>
+                          </div>
+                          <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
+                            <div
+                              className={`h-full rounded-full ${
+                                pct >= 90
+                                  ? 'bg-rose-500'
+                                  : pct >= 70
+                                  ? 'bg-amber-400'
+                                  : 'bg-emerald-400'
+                              }`}
+                              style={{ width: `${Math.min(100, pct)}%` }}
+                            />
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-              ) : (
-                filteredActiveTickets.map((t) => {
-                  const p = pisos.find((x) => x.id === t.piso_id);
-                  const isSel = t.id === selectedExitTicketId;
-                  return (
-                    <button
-                      key={t.id}
-                      type="button"
-                      onClick={() => handleSelectExitTicket(t)}
-                      className={`w-full p-3.5 rounded-2xl border text-left flex items-center justify-between transition active:scale-[0.99] ${
-                        isSel
-                          ? 'bg-emerald-500/15 border-emerald-400'
-                          : 'bg-slate-900 border-slate-800 hover:border-slate-700'
-                      }`}
-                    >
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <span className="text-xl font-black tracking-wider text-white font-mono">
-                            {t.placa}
+
+                {/* Módulo de Cascos + Cámara */}
+                <div className="bg-slate-900 border border-slate-800 rounded-3xl p-4">
+                  <div className="flex items-center justify-between mb-2.5">
+                    <label className="text-xs font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                      <HardHat className="w-4 h-4 text-amber-400" />
+                      Cascos Recibidos
+                    </label>
+                    {cascos > 0 && (
+                      <span className="text-[11px] font-bold text-amber-300">
+                        Foto de evidencia habilitada
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2.5">
+                    {([0, 1, 2] as const).map((qty) => (
+                      <button
+                        key={qty}
+                        type="button"
+                        onClick={() => {
+                          setCascos(qty);
+                          if (qty === 0) setFotoCascos(null);
+                        }}
+                        className={`py-4 rounded-2xl border-2 font-black text-xl transition active:scale-95 ${
+                          cascos === qty
+                            ? 'border-amber-400 bg-amber-500/20 text-amber-300'
+                            : 'border-slate-800 bg-slate-950 text-slate-400'
+                        }`}
+                      >
+                        {qty} {qty === 1 ? 'Casco' : 'Cascos'}
+                      </button>
+                    ))}
+                  </div>
+
+                  {cascos > 0 && (
+                    <div className="mt-3">
+                      <input
+                        ref={helmetInputRef}
+                        type="file"
+                        accept="image/*"
+                        capture="environment"
+                        onChange={handleHelmetPhotoChange}
+                        className="hidden"
+                      />
+                      {fotoCascos ? (
+                        <div className="relative rounded-2xl overflow-hidden border border-emerald-500/50">
+                          <img
+                            src={fotoCascos}
+                            alt="Evidencia de cascos"
+                            className="w-full h-40 object-cover"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => helmetInputRef.current?.click()}
+                            className="absolute bottom-2 right-2 px-3 py-1.5 rounded-xl bg-slate-950/90 text-white text-xs font-bold flex items-center gap-1.5 border border-slate-700"
+                          >
+                            <Camera className="w-4 h-4 text-amber-400" />
+                            Retomar Foto
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => helmetInputRef.current?.click()}
+                          className="w-full py-4 rounded-2xl border-2 border-dashed border-amber-400/60 bg-amber-500/10 hover:bg-amber-500/15 text-amber-300 font-black text-sm flex items-center justify-center gap-2 active:scale-98"
+                        >
+                          <Camera className="w-5 h-5" />
+                          TOMAR FOTO DE {cascos} CASCO{cascos > 1 ? 'S' : ''}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Botón Principal: Registrar Entrada e Imprimir */}
+                <button
+                  type="button"
+                  onClick={handleCreateEntry}
+                  className="w-full py-5 rounded-3xl bg-emerald-500 hover:bg-emerald-400 active:scale-[0.98] text-slate-950 font-black text-lg shadow-xl shadow-emerald-500/25 flex items-center justify-center gap-2.5 transition"
+                >
+                  <Printer className="w-6 h-6" />
+                  REGISTRAR ENTRADA E IMPRIMIR (58mm)
+                </button>
+
+                {/* Lista de Motos Activas en la Sede (para salida rápida en 1 toque) */}
+                <div className="space-y-2 pt-2">
+                  <div className="flex items-center justify-between px-1">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                      Motos adentro ahora ({filteredActiveTickets.length})
+                    </h3>
+                    <span className="text-[11px] text-slate-500">Toca una para dar salida</span>
+                  </div>
+
+                  {filteredActiveTickets.length === 0 ? (
+                    <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 text-center text-xs text-slate-400">
+                      {cleanPlaca
+                        ? `La placa ${cleanPlaca} no está adentro: presiona "REGISTRAR ENTRADA" arriba.`
+                        : 'No hay motos activas en esta sede.'}
+                    </div>
+                  ) : (
+                    filteredActiveTickets.map((t) => {
+                      const p = pisos.find((x) => x.id === t.piso_id);
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => handleSelectExitTicket(t)}
+                          className="w-full p-3.5 rounded-2xl border bg-slate-900 border-slate-800 hover:border-amber-400/60 text-left flex items-center justify-between transition active:scale-[0.99]"
+                        >
+                          <div>
+                            <div className="flex items-center gap-2">
+                              <span className="text-xl font-black tracking-wider text-white font-mono">
+                                {t.placa}
+                              </span>
+                              {t.es_mensualidad && (
+                                <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300">
+                                  MENSUAL
+                                </span>
+                              )}
+                              {t.cantidad_cascos > 0 && (
+                                <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300">
+                                  {t.cantidad_cascos} CASCO{t.cantidad_cascos > 1 ? 'S' : ''}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-xs text-slate-400 mt-0.5">
+                              {p?.nombre} · Entrada {formatTimeOnly(t.fecha_entrada)} · {t.consecutivo}
+                            </div>
+                          </div>
+                          <span className="text-xs font-black text-amber-300 px-2.5 py-1 rounded-xl bg-amber-500/10 border border-amber-500/30">
+                            Salida →
                           </span>
-                          {t.es_mensualidad && (
-                            <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300">
-                              MENSUAL
-                            </span>
-                          )}
-                          {t.cantidad_cascos > 0 && (
-                            <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300">
-                              {t.cantidad_cascos} CASCO{t.cantidad_cascos > 1 ? 'S' : ''}
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-xs text-slate-400 mt-0.5">
-                          {p?.nombre} · Entrada {formatTimeOnly(t.fecha_entrada)} · {t.consecutivo}
-                        </div>
-                      </div>
-                      <ArrowUpFromLine className="w-5 h-5 text-emerald-400 shrink-0" />
-                    </button>
-                  );
-                })
-              )}
-            </div>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              </>
+            )}
           </div>
         )}
 
@@ -1137,10 +1387,9 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
 
       {/* Bottom Navigation Bar (One-Hand Android Optimized) */}
       <nav className="fixed bottom-0 inset-x-0 z-30 bg-slate-900/95 backdrop-blur border-t border-slate-800 px-2 py-2">
-        <div className="max-w-lg mx-auto grid grid-cols-4 gap-1.5">
+        <div className="max-w-lg mx-auto grid grid-cols-3 gap-1.5">
           {[
-            { id: 'ENTRADA' as OperatorTab, label: 'Entrada', icon: ArrowDownToLine },
-            { id: 'SALIDA' as OperatorTab, label: 'Salida', icon: ArrowUpFromLine },
+            { id: 'OPERACION' as OperatorTab, label: 'Motos', icon: Bike },
             { id: 'GASTOS' as OperatorTab, label: 'Gastos', icon: Wallet },
             { id: 'CIERRE' as OperatorTab, label: 'Cierre', icon: ClipboardCheck },
           ].map((item) => {
@@ -1183,6 +1432,35 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
           onScanSuccess={handleQrDecoded}
           onClose={() => setShowQrScanner(false)}
         />
+      )}
+
+      {/* Lightbox Zoom Foto de Cascos */}
+      {zoomHelmetUrl && (
+        <div
+          className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setZoomHelmetUrl(null)}
+        >
+          <div
+            className="max-w-md w-full bg-slate-900 border border-slate-700 rounded-3xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between p-3.5 border-b border-slate-800">
+              <span className="font-black text-sm text-white">Evidencia Fotográfica de Cascos</span>
+              <button
+                type="button"
+                onClick={() => setZoomHelmetUrl(null)}
+                className="w-8 h-8 rounded-full bg-slate-800 flex items-center justify-center text-slate-300"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <img
+              src={zoomHelmetUrl}
+              alt="Foto cascos ampliada"
+              className="w-full max-h-[70vh] object-contain bg-slate-950"
+            />
+          </div>
+        </div>
       )}
     </div>
   );

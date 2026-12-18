@@ -95,9 +95,18 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({
                   onClick={() =>
                     onScanSuccess(JSON.stringify({ id: t.id, placa: t.placa, c: t.consecutivo }))
                   }
-                  className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-emerald-500/20 border border-slate-700 hover:border-emerald-400 text-xs font-mono font-bold text-white"
+                  className={`px-2.5 py-1.5 rounded-xl border text-xs font-mono font-bold flex items-center gap-1.5 ${
+                    t.cantidad_cascos > 0
+                      ? 'bg-amber-500/10 border-amber-500/40 text-amber-200 hover:bg-amber-500/20'
+                      : 'bg-emerald-500/10 border-emerald-500/40 text-emerald-200 hover:bg-emerald-500/20'
+                  }`}
                 >
-                  {t.placa} ({t.id})
+                  <span>{t.placa}</span>
+                  <span className="text-[10px] opacity-80 font-sans">
+                    {t.cantidad_cascos > 0
+                      ? `· ${t.cantidad_cascos} casco${t.cantidad_cascos > 1 ? 's' : ''}`
+                      : '· Sin cascos'}
+                  </span>
                 </button>
               ))}
             </div>

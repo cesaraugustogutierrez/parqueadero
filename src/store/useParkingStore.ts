@@ -387,6 +387,65 @@ export function useParkingStore() {
     [db.tickets, db.mensualidades, db.gasConfig, pushToGas]
   );
 
+  // Cambiar método de pago de una salida recién cerrada (útil tras salida rápida por QR)
+  const updateExitPaymentMethod = useCallback(
+    (ticketId: string, newMethod: PaymentMethod): { ok: boolean; ticket?: Ticket } => {
+      const target = db.tickets.find(
+        (t) =>
+          t.id === ticketId &&
+          t.estado === 'FINALIZADO' &&
+          t.valor_cobrado > 0 &&
+          (t.metodo_pago === 'EFECTIVO' || t.metodo_pago === 'TRANSFERENCIA')
+      );
+      if (!target || target.metodo_pago === newMethod) {
+        return { ok: false };
+      }
+
+      const oldMethod = target.metodo_pago;
+      const updatedTicket: Ticket = {
+        ...target,
+        metodo_pago: newMethod,
+      };
+
+      const targetTurno = target.turno_salida_id
+        ? db.turnos.find((tur) => tur.id === target.turno_salida_id)
+        : undefined;
+
+      let updatedTurno: Turno | undefined;
+      if (targetTurno) {
+        const deltaEf =
+          newMethod === 'EFECTIVO' && oldMethod === 'TRANSFERENCIA'
+            ? target.valor_cobrado
+            : newMethod === 'TRANSFERENCIA' && oldMethod === 'EFECTIVO'
+            ? -target.valor_cobrado
+            : 0;
+        const deltaTr = -deltaEf;
+        const newEfectivo = targetTurno.total_efectivo + deltaEf;
+        updatedTurno = {
+          ...targetTurno,
+          total_efectivo: newEfectivo,
+          total_transferencia: targetTurno.total_transferencia + deltaTr,
+          efectivo_neto_entregar: newEfectivo - targetTurno.total_gastos,
+        };
+      }
+
+      setDb((prev) => ({
+        ...prev,
+        tickets: prev.tickets.map((t) => (t.id === ticketId ? updatedTicket : t)),
+        turnos: updatedTurno
+          ? prev.turnos.map((tur) => (tur.id === updatedTurno.id ? updatedTurno : tur))
+          : prev.turnos,
+      }));
+
+      void pushToGas('tickets', updatedTicket, db.gasConfig);
+      if (updatedTurno) {
+        void pushToGas('turnos', updatedTurno, db.gasConfig);
+      }
+      return { ok: true, ticket: updatedTicket };
+    },
+    [db.tickets, db.turnos, db.gasConfig, pushToGas]
+  );
+
   // Renovar o crear mensualidad ($50.000 COP / 30 días)
   const renewOrCreateMensualidad = useCallback(
     (params: {
@@ -913,6 +972,7 @@ export function useParkingStore() {
     openShift,
     registerEntry,
     registerExit,
+    updateExitPaymentMethod,
     renewOrCreateMensualidad,
     registerExpense,
     closeShift,

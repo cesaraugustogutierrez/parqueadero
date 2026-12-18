@@ -19,6 +19,7 @@ export function App() {
     openShift,
     registerEntry,
     registerExit,
+    updateExitPaymentMethod,
     renewOrCreateMensualidad,
     registerExpense,
     closeShift,
@@ -135,6 +136,7 @@ export function App() {
       gastos={db.gastos}
       onRegisterEntry={registerEntry}
       onRegisterExit={registerExit}
+      onUpdateExitPaymentMethod={updateExitPaymentMethod}
       onRenewMensualidad={renewOrCreateMensualidad}
       onRegisterExpense={registerExpense}
       onCloseShift={closeShift}
