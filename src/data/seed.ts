@@ -1,12 +1,16 @@
 import {
+  DEFAULT_PARQUEADERO_ID,
   SPREADSHEET_ID_DEFAULT,
   TARIFA_DIA_COP,
   TARIFA_MENSUALIDAD_COP,
+  type BackupConfig,
   type ConfiguracionHorarioSede,
   type Gasto,
   type Mensualidad,
   type PagoMensualidad,
+  type PagoParqueadero,
   type ParkingDatabase,
+  type Parqueadero,
   type Piso,
   type Sede,
   type Ticket,
@@ -15,6 +19,7 @@ import {
 } from '../types/parking';
 import { createDefaultScheduleConfig } from '../utils/scheduler';
 import { createDefaultVehicleTariffs } from '../utils/pricing';
+import { toYmd } from '../utils/tenant';
 
 function makeHelmetSvgDataUrl(label: string, color1: string, color2?: string): string {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="420" height="300" viewBox="0 0 420 300">
@@ -68,9 +73,50 @@ function addHours(base: Date, hours: number): string {
 export function createSeedDatabase(): ParkingDatabase {
   const now = new Date();
 
+  const dueDate = new Date(now);
+  dueDate.setDate(dueDate.getDate() + 12);
+
+  const lastPaidDate = new Date(now);
+  lastPaidDate.setDate(lastPaidDate.getDate() - 18);
+
+  const parqueaderos: Parqueadero[] = [
+    {
+      id: DEFAULT_PARQUEADERO_ID,
+      codigo: 'PRINCIPAL',
+      nombre: 'Parqueadero Principal',
+      ciudad: 'Cali',
+      nit_rut: '901.450.210-1',
+      nombre_contacto: 'Carlos Mendoza',
+      telefono_contacto: '310 455 8890',
+      email_contacto: 'admin@parqueadero.co',
+      estado: 'ACTIVO',
+      plan_nombre: 'Pro Multisede',
+      valor_mensual: 120000,
+      dia_pago: dueDate.getDate(),
+      fecha_proximo_pago: toYmd(dueDate),
+      ultimo_pago_fecha: toYmd(lastPaidDate),
+      notas: 'Parqueadero inicial de demostración.',
+      creado_en: addDays(now, -120),
+    },
+  ];
+
+  const pagos_parqueaderos: PagoParqueadero[] = [
+    {
+      id: 'ppk-1',
+      parqueadero_id: DEFAULT_PARQUEADERO_ID,
+      valor: 120000,
+      metodo_pago: 'TRANSFERENCIA',
+      periodo: `${lastPaidDate.getFullYear()}-${String(lastPaidDate.getMonth() + 1).padStart(2, '0')}`,
+      fecha_pago: addDays(now, -18),
+      referencia: 'NEQUI-88421',
+      observacion: 'Mensualidad inicial al día',
+    },
+  ];
+
   const sedes: Sede[] = [
     {
       id: 'sede-1',
+      parqueadero_id: DEFAULT_PARQUEADERO_ID,
       nombre: 'Sede 1 - Principal',
       direccion: 'Cra 10 # 18-45, Centro',
       telefono: '310 455 8890',
@@ -81,6 +127,7 @@ export function createSeedDatabase(): ParkingDatabase {
   const pisos: Piso[] = [
     {
       id: 's1-p1',
+      parqueadero_id: DEFAULT_PARQUEADERO_ID,
       sede_id: 'sede-1',
       tipo: 'PISO',
       codigo: 'P1',
@@ -92,7 +139,17 @@ export function createSeedDatabase(): ParkingDatabase {
 
   const usuarios: Usuario[] = [
     {
+      id: 'usr-master',
+      nombre: 'César (Administrador Maestro)',
+      rol: 'SUPER_ADMIN',
+      usuario_admin: 'maestro',
+      password_admin: 'maestro123',
+      activo: true,
+      creado_en: addDays(now, -180),
+    },
+    {
       id: 'usr-admin',
+      parqueadero_id: DEFAULT_PARQUEADERO_ID,
       nombre: 'Carlos Mendoza (Dueño)',
       rol: 'ADMIN',
       usuario_admin: 'admin',
@@ -656,18 +713,39 @@ export function createSeedDatabase(): ParkingDatabase {
   ];
 
   const horarios_config: ConfiguracionHorarioSede[] = [
-    createDefaultScheduleConfig('sede-1', 'HORARIO_FIJO'),
+    {
+      ...createDefaultScheduleConfig('sede-1', 'HORARIO_FIJO'),
+      parqueadero_id: DEFAULT_PARQUEADERO_ID,
+    },
   ];
 
+  const stampTenant = <T extends object>(items: T[]): (T & { parqueadero_id: string })[] =>
+    items.map((item) => ({ ...item, parqueadero_id: DEFAULT_PARQUEADERO_ID }));
+
+  const backup_config: BackupConfig = {
+    activo: true,
+    hora_madrugada: 2,
+    retencion_dias: 30,
+    ultimo_backup_en: null,
+    carpeta_drive_url: null,
+    trigger_instalado: false,
+  };
+
   return {
+    parqueaderos,
+    pagos_parqueaderos,
+    backup_config,
+    backups_log: [],
     sedes,
     pisos,
-    usuarios,
-    turnos,
-    tickets,
-    mensualidades,
-    pagos_mensualidad,
-    gastos,
+    usuarios: usuarios.map((u) =>
+      u.rol === 'SUPER_ADMIN' ? u : { ...u, parqueadero_id: DEFAULT_PARQUEADERO_ID }
+    ),
+    turnos: stampTenant(turnos),
+    tickets: stampTenant(tickets),
+    mensualidades: stampTenant(mensualidades),
+    pagos_mensualidad: stampTenant(pagos_mensualidad),
+    gastos: stampTenant(gastos),
     consecutivos: {
       'sede-1': 1005,
     },
@@ -680,6 +758,6 @@ export function createSeedDatabase(): ParkingDatabase {
     },
     horarios_config,
     programaciones_mensuales: [],
-    tarifas_vehiculos: createDefaultVehicleTariffs(),
+    tarifas_vehiculos: stampTenant(createDefaultVehicleTariffs()),
   };
 }

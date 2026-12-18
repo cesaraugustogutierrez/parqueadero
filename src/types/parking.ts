@@ -1,4 +1,4 @@
-export type UserRole = 'OPERADOR' | 'ADMIN';
+export type UserRole = 'OPERADOR' | 'ADMIN' | 'SUPER_ADMIN';
 export type ShiftType = 'MAÑANA' | 'TARDE' | 'TRASNOCHO';
 export type PaymentMethod = 'EFECTIVO' | 'TRANSFERENCIA';
 export type TicketPaymentMethod = PaymentMethod | 'MENSUALIDAD';
@@ -11,14 +11,69 @@ export type TipoNivel = 'PISO' | 'SOTANO';
 export type ModalidadSede = 'SEDE_FIJA' | 'ROTATIVO';
 export type VehicleTypeId = 'MOTO' | 'CARRO' | 'BICICLETA' | 'MOTO_ELECTRICA' | 'SCOOTER' | string;
 export type BillingMode = 'MINUTO' | 'FRACCION' | 'HORA' | 'DIA';
+export type ParqueaderoEstado = 'ACTIVO' | 'PRUEBA' | 'SUSPENDIDO';
+export type ParqueaderoPagoEstado = 'AL_DIA' | 'POR_VENCER' | 'VENCIDO';
 
 export const TARIFA_DIA_COP = 3800;
 export const TARIFA_MENSUALIDAD_COP = 50000;
 export const VIGENCIA_MENSUALIDAD_DIAS = 30;
+export const DEFAULT_PARQUEADERO_ID = 'pk-1';
 export const SPREADSHEET_ID_DEFAULT = '1DZZFVlA_nCvy_d5xpBwR8I4BkcmiwwrVz6AmgjgYfxY';
+
+export interface Parqueadero {
+  id: string;
+  codigo: string;
+  nombre: string;
+  ciudad: string;
+  nit_rut: string;
+  nombre_contacto: string;
+  telefono_contacto: string;
+  email_contacto: string;
+  estado: ParqueaderoEstado;
+  plan_nombre: string;
+  valor_mensual: number;
+  dia_pago: number;
+  fecha_proximo_pago: string; // YYYY-MM-DD
+  ultimo_pago_fecha: string | null; // YYYY-MM-DD | null
+  notas: string;
+  creado_en: string;
+}
+
+export interface PagoParqueadero {
+  id: string;
+  parqueadero_id: string;
+  valor: number;
+  metodo_pago: PaymentMethod;
+  periodo: string;
+  fecha_pago: string;
+  referencia: string;
+  observacion: string;
+}
+
+export interface BackupConfig {
+  activo: boolean;
+  hora_madrugada: number; // 0..5
+  retencion_dias: number;
+  ultimo_backup_en: string | null;
+  carpeta_drive_url: string | null;
+  trigger_instalado: boolean;
+}
+
+export interface BackupLogEntry {
+  id: string;
+  fecha: string;
+  origen: 'AUTOMATICO_MADRUGADA' | 'MANUAL_CLOUD' | 'MANUAL_LOCAL';
+  estado: 'OK' | 'ERROR';
+  archivo_sheet_nombre: string;
+  archivo_sheet_url: string;
+  archivo_json_url: string;
+  total_registros: number;
+  detalle: string;
+}
 
 export interface Sede {
   id: string;
+  parqueadero_id?: string;
   nombre: string;
   direccion: string;
   telefono: string;
@@ -27,6 +82,7 @@ export interface Sede {
 
 export interface Piso {
   id: string;
+  parqueadero_id?: string;
   sede_id: string;
   tipo: TipoNivel;
   codigo: string; // 'P1', 'P2', 'P3', 'S1', 'S2'...
@@ -47,6 +103,7 @@ export interface ColaboradorRestricciones {
 
 export interface Usuario {
   id: string;
+  parqueadero_id?: string;
   nombre: string;
   rol: UserRole;
   pin?: string; // 4 dígitos para operadores
@@ -70,6 +127,7 @@ export interface Usuario {
 
 export interface Turno {
   id: string;
+  parqueadero_id?: string;
   usuario_id: string;
   sede_id: string;
   tipo_turno: ShiftType;
@@ -88,6 +146,7 @@ export interface Turno {
 
 export interface Ticket {
   id: string;
+  parqueadero_id?: string;
   consecutivo: string;
   sede_id: string;
   piso_id: string;
@@ -111,6 +170,7 @@ export interface Ticket {
 
 export interface Mensualidad {
   id: string;
+  parqueadero_id?: string;
   placa: string;
   tipo_vehiculo?: VehicleTypeId;
   nombre_cliente: string;
@@ -124,6 +184,7 @@ export interface Mensualidad {
 
 export interface PagoMensualidad {
   id: string;
+  parqueadero_id?: string;
   mensualidad_id: string;
   placa: string;
   valor: number;
@@ -136,6 +197,7 @@ export interface PagoMensualidad {
 
 export interface Gasto {
   id: string;
+  parqueadero_id?: string;
   turno_id: string;
   sede_id: string;
   usuario_id: string;
@@ -165,6 +227,7 @@ export interface TurnoPlantilla {
 
 export interface ConfiguracionHorarioSede {
   sede_id: string;
+  parqueadero_id?: string;
   modo: ModoHorario;
   hora_apertura: string;
   hora_cierre: string;
@@ -212,6 +275,7 @@ export interface ResumenColaboradorMes {
 
 export interface ProgramacionMensual {
   id: string;
+  parqueadero_id?: string;
   sede_id: string;
   anio: number;
   mes: number; // 1..12
@@ -226,6 +290,7 @@ export interface ProgramacionMensual {
 
 export interface VehicleTariffConfig {
   id: VehicleTypeId;
+  parqueadero_id?: string;
   nombre: string;
   codigo_corto: string;
   activo: boolean;
@@ -246,6 +311,10 @@ export interface VehicleTariffConfig {
 }
 
 export interface ParkingDatabase {
+  parqueaderos: Parqueadero[];
+  pagos_parqueaderos: PagoParqueadero[];
+  backup_config: BackupConfig;
+  backups_log: BackupLogEntry[];
   sedes: Sede[];
   pisos: Piso[];
   usuarios: Usuario[];

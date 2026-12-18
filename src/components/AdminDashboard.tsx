@@ -91,6 +91,9 @@ type AdminTab =
 
 interface AdminDashboardProps {
   admin: Usuario;
+  parqueaderoNombre?: string;
+  isMasterSupportMode?: boolean;
+  onBackToMaster?: () => void;
   db: ParkingDatabase;
   syncStatus: 'IDLE' | 'SYNCING' | 'OK' | 'ERROR';
   onUpsertEmployee: (emp: UpsertEmployeeInput) => { ok: boolean; error?: string };
@@ -140,6 +143,9 @@ interface AdminDashboardProps {
 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   admin,
+  parqueaderoNombre,
+  isMasterSupportMode = false,
+  onBackToMaster,
   db,
   syncStatus,
   onUpsertEmployee,
@@ -546,6 +552,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 pb-12">
+      {isMasterSupportMode && onBackToMaster && (
+        <div className="bg-indigo-600 text-white px-4 py-2 text-xs font-bold">
+          <div className="max-w-6xl mx-auto flex flex-wrap items-center justify-between gap-2">
+            <span>
+              MODO SOPORTE MAESTRO · Administrando: <strong>{parqueaderoNombre || 'Parqueadero'}</strong>
+            </span>
+            <button
+              type="button"
+              onClick={onBackToMaster}
+              className="rounded-lg bg-white px-3 py-1 text-xs font-extrabold text-indigo-700 hover:bg-indigo-50"
+            >
+              ← Volver al Panel Maestro
+            </button>
+          </div>
+        </div>
+      )}
       {/* Top Admin Header + Global Sede Filter */}
       <header className="sticky top-0 z-30 bg-slate-900/95 backdrop-blur border-b border-slate-800">
         <div className="max-w-6xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
@@ -555,7 +577,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 ADMIN
               </span>
               <h1 className="text-base sm:text-lg font-black text-white">
-                PARKITY · Panel del Dueño
+                PARKITY · {parqueaderoNombre || 'Panel del Dueño'}
               </h1>
             </div>
             <p className="text-xs text-slate-400">{admin.nombre}</p>
@@ -1840,23 +1862,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               )}
             </div>
 
-            <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 space-y-4">
-              <h2 className="font-black text-base text-white">Datos de Prueba (Seed)</h2>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                La aplicación funciona 100% offline-first desde el navegador del teléfono. Si deseas reiniciar los datos de prueba (2 sedes, colaboradores con PIN 1111–6666, ficha médica/emergencia, horarios, motos activas, mensualidades y turnos de auditoría), haz clic abajo:
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  onResetSeed();
-                  notify('Datos de prueba (seed) restaurados.');
-                }}
-                className="px-4 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white font-bold text-xs flex items-center gap-2"
-              >
-                <RotateCcw className="w-4 h-4 text-amber-400" />
-                Restaurar Datos de Prueba (Seed)
-              </button>
-            </div>
+            {isMasterSupportMode && (
+              <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 space-y-4">
+                <h2 className="font-black text-base text-white">Datos de Prueba (Seed)</h2>
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  Solo visible en Modo Soporte Maestro. Restaura toda la base local a los datos iniciales de demostración.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onResetSeed();
+                    notify('Datos de prueba (seed) restaurados.');
+                  }}
+                  className="px-4 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white font-bold text-xs flex items-center gap-2"
+                >
+                  <RotateCcw className="w-4 h-4 text-amber-400" />
+                  Restaurar Datos de Prueba (Seed)
+                </button>
+              </div>
+            )}
           </div>
         )}
       </main>

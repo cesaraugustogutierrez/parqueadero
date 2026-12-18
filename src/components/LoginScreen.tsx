@@ -1,13 +1,22 @@
-import React, { useState } from 'react';
-import { Building2, Delete, KeyRound, ShieldCheck, Sunrise, Sunset, Moon, Bike, Lock } from 'lucide-react';
-import type { Sede, ShiftType, Usuario } from '../types/parking';
+import React, { useMemo, useState } from 'react';
+import { Building2, Delete, KeyRound, ShieldCheck, Sunrise, Sunset, Moon, Bike, Lock, Sparkles } from 'lucide-react';
+import {
+  DEFAULT_PARQUEADERO_ID,
+  type Parqueadero,
+  type Sede,
+  type ShiftType,
+  type Usuario,
+} from '../types/parking';
 import { isUserAllowedInSede, normalizeRestrictions } from '../utils/scheduler';
+import { resolveParqueaderoId } from '../utils/tenant';
 
 interface LoginScreenProps {
+  parqueaderos: Parqueadero[];
   usuarios: Usuario[];
   sedes: Sede[];
   onOperatorLogin: (usuario: Usuario, sedeId: string, turno: ShiftType) => void;
   onAdminLogin: (usuario: Usuario) => void;
+  onMasterLogin: (usuario: Usuario) => void;
 }
 
 const SHIFT_OPTIONS: { value: ShiftType; label: string; horario: string; icon: React.ReactNode }[] = [
@@ -17,15 +26,53 @@ const SHIFT_OPTIONS: { value: ShiftType; label: string; horario: string; icon: R
 ];
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({
+  parqueaderos,
   usuarios,
   sedes,
   onOperatorLogin,
   onAdminLogin,
+  onMasterLogin,
 }) => {
   const [mode, setMode] = useState<'OPERADOR' | 'ADMIN'>('OPERADOR');
+  const activeParqueaderos = useMemo(
+    () => parqueaderos.filter((p) => p.estado !== 'SUSPENDIDO'),
+    [parqueaderos]
+  );
+  const [selectedParqueaderoId, setSelectedParqueaderoId] = useState<string>(
+    () => activeParqueaderos[0]?.id || parqueaderos[0]?.id || DEFAULT_PARQUEADERO_ID
+  );
+  const effectiveParqueaderoId = activeParqueaderos.some((p) => p.id === selectedParqueaderoId)
+    ? selectedParqueaderoId
+    : activeParqueaderos[0]?.id || DEFAULT_PARQUEADERO_ID;
+
+  const tenantOperadores = useMemo(
+    () =>
+      usuarios.filter(
+        (u) =>
+          u.rol === 'OPERADOR' &&
+          u.activo &&
+          resolveParqueaderoId(u.parqueadero_id) === effectiveParqueaderoId
+      ),
+    [usuarios, effectiveParqueaderoId]
+  );
+
+  const tenantSedes = useMemo(
+    () =>
+      sedes.filter(
+        (s) => s.activa && resolveParqueaderoId(s.parqueadero_id) === effectiveParqueaderoId
+      ),
+    [sedes, effectiveParqueaderoId]
+  );
+
   const [pin, setPin] = useState('');
   const [matchedOperator, setMatchedOperator] = useState<Usuario | null>(null);
-  const [selectedSedeId, setSelectedSedeId] = useState<string>(sedes[0]?.id || 'sede-1');
+  const [selectedSedeId, setSelectedSedeId] = useState<string>(
+    () => tenantSedes[0]?.id || sedes[0]?.id || 'sede-1'
+  );
+  const effectiveSedeId = tenantSedes.some((s) => s.id === selectedSedeId)
+    ? selectedSedeId
+    : tenantSedes[0]?.id || '';
+
   const [selectedShift, setSelectedShift] = useState<ShiftType>(() => {
     const h = new Date().getHours();
     if (h >= 6 && h < 14) return 'MAÑANA';
@@ -34,24 +81,26 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   });
   const [error, setError] = useState('');
 
-  // Admin state
+  // Admin / Maestro state
   const [adminUser, setAdminUser] = useState('admin');
   const [adminPass, setAdminPass] = useState('');
 
   const handleDigit = (digit: string) => {
     setError('');
+    if (activeParqueaderos.length === 0) {
+      setError('No hay parqueaderos activos disponibles en este momento.');
+      return;
+    }
     if (pin.length >= 4) return;
     const nextPin = pin + digit;
     setPin(nextPin);
 
     if (nextPin.length === 4) {
-      const found = usuarios.find(
-        (u) => u.rol === 'OPERADOR' && u.activo && u.pin === nextPin
-      );
+      const found = tenantOperadores.find((u) => u.pin === nextPin);
       if (found) {
         setMatchedOperator(found);
       } else {
-        setError('PIN incorrecto o usuario inactivo.');
+        setError('PIN incorrecto o colaborador inactivo en este parqueadero.');
         setTimeout(() => setPin(''), 450);
       }
     }
@@ -63,24 +112,45 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   };
 
   const handleStartShift = () => {
-    if (!matchedOperator) return;
-    onOperatorLogin(matchedOperator, selectedSedeId, selectedShift);
+    if (!matchedOperator || !effectiveSedeId) return;
+    onOperatorLogin(matchedOperator, effectiveSedeId, selectedShift);
   };
 
   const handleAdminSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    const cleanUser = adminUser.trim().toLowerCase();
+
+    const master = usuarios.find(
+      (u) =>
+        u.rol === 'SUPER_ADMIN' &&
+        u.activo &&
+        u.usuario_admin?.trim().toLowerCase() === cleanUser &&
+        u.password_admin === adminPass
+    );
+    if (master) {
+      onMasterLogin(master);
+      return;
+    }
+
     const admin = usuarios.find(
       (u) =>
         u.rol === 'ADMIN' &&
         u.activo &&
-        u.usuario_admin?.toLowerCase() === adminUser.trim().toLowerCase() &&
+        u.usuario_admin?.trim().toLowerCase() === cleanUser &&
         u.password_admin === adminPass
     );
     if (!admin) {
       setError('Credenciales de administrador inválidas.');
       return;
     }
+
+    const pk = parqueaderos.find((p) => p.id === resolveParqueaderoId(admin.parqueadero_id));
+    if (pk && pk.estado === 'SUSPENDIDO') {
+      setError('Este parqueadero está suspendido. Comunícate con el administrador maestro.');
+      return;
+    }
+
     onAdminLogin(admin);
   };
 
@@ -96,7 +166,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             PARK<span className="text-emerald-400">ITY</span>
           </h1>
           <p className="text-xs text-slate-400 mt-1">
-            Control Multisede · Tarifa Plana $3.800 · POS Bluetooth
+            Plataforma Multi-Parqueadero · Control Total · Backups Cloud
           </p>
         </div>
 
@@ -139,6 +209,40 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         <div className="bg-slate-900/90 border border-slate-800 rounded-3xl p-5 shadow-2xl">
           {mode === 'OPERADOR' && !matchedOperator && (
             <div>
+              {activeParqueaderos.length > 1 ? (
+                <div className="mb-4">
+                  <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
+                    Parqueadero
+                  </label>
+                  <select
+                    value={effectiveParqueaderoId}
+                    onChange={(e) => {
+                      setSelectedParqueaderoId(e.target.value);
+                      setPin('');
+                      setError('');
+                    }}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm font-bold text-white focus:outline-none focus:border-emerald-400"
+                  >
+                    {activeParqueaderos.map((pk) => (
+                      <option key={pk.id} value={pk.id}>
+                        {pk.nombre} ({pk.ciudad})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : activeParqueaderos.length === 1 ? (
+                <div className="mb-3 text-center">
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-[11px] font-bold text-emerald-300">
+                    <Building2 className="w-3.5 h-3.5" />
+                    {activeParqueaderos[0].nombre}
+                  </span>
+                </div>
+              ) : (
+                <div className="mb-4 text-center text-xs font-semibold text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-xl py-2 px-3">
+                  Todos los parqueaderos se encuentran suspendidos.
+                </div>
+              )}
+
               <p className="text-center text-sm font-semibold text-slate-300 mb-4">
                 Ingresa tu PIN personal de 4 dígitos
               </p>
@@ -210,21 +314,19 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   PINes de prueba rápidos (seed):
                 </p>
                 <div className="flex flex-wrap justify-center gap-1.5">
-                  {usuarios
-                    .filter((u) => u.rol === 'OPERADOR' && u.activo)
-                    .map((op) => (
-                      <button
-                        key={op.id}
-                        type="button"
-                        onClick={() => {
-                          setPin(op.pin || '');
-                          setMatchedOperator(op);
-                        }}
-                        className="text-[11px] px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700"
-                      >
-                        {op.nombre.split(' ')[0]}: <span className="font-mono font-bold text-emerald-400">{op.pin}</span>
-                      </button>
-                    ))}
+                  {tenantOperadores.map((op) => (
+                    <button
+                      key={op.id}
+                      type="button"
+                      onClick={() => {
+                        setPin(op.pin || '');
+                        setMatchedOperator(op);
+                      }}
+                      className="text-[11px] px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700"
+                    >
+                      {op.nombre.split(' ')[0]}: <span className="font-mono font-bold text-emerald-400">{op.pin}</span>
+                    </button>
+                  ))}
                 </div>
               </div>
             </div>
@@ -256,22 +358,20 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   1. Selecciona tu Sede
                 </label>
                 <div className="grid grid-cols-1 gap-2">
-                  {sedes
-                    .filter((s) => s.activa)
-                    .map((sede) => {
-                      const allowed = isUserAllowedInSede(matchedOperator, sede.id);
-                      const rest = normalizeRestrictions(matchedOperator.restricciones_horario);
-                      return (
-                        <button
-                          key={sede.id}
-                          type="button"
-                          onClick={() => setSelectedSedeId(sede.id)}
-                          className={`p-3.5 rounded-2xl border-2 text-left transition active:scale-[0.99] ${
-                            selectedSedeId === sede.id
-                              ? 'border-emerald-400 bg-emerald-500/15 text-white'
-                              : 'border-slate-800 bg-slate-950 text-slate-300'
-                          }`}
-                        >
+                  {tenantSedes.map((sede) => {
+                    const allowed = isUserAllowedInSede(matchedOperator, sede.id);
+                    const rest = normalizeRestrictions(matchedOperator.restricciones_horario);
+                    return (
+                      <button
+                        key={sede.id}
+                        type="button"
+                        onClick={() => setSelectedSedeId(sede.id)}
+                        className={`p-3.5 rounded-2xl border-2 text-left transition active:scale-[0.99] ${
+                          effectiveSedeId === sede.id
+                            ? 'border-emerald-400 bg-emerald-500/15 text-white'
+                            : 'border-slate-800 bg-slate-950 text-slate-300'
+                        }`}
+                      >
                           <div className="flex items-center justify-between gap-2">
                             <span className="font-bold text-base">{sede.nombre}</span>
                             <span
@@ -338,7 +438,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             <form onSubmit={handleAdminSubmit} className="space-y-4">
               <div className="flex items-center gap-2 text-sky-400 mb-1">
                 <Lock className="w-5 h-5" />
-                <span className="text-sm font-bold">Panel de Control y Auditoría del Dueño</span>
+                <span className="text-sm font-bold">Panel Admin Parqueadero o Administrador Maestro</span>
               </div>
 
               <div>
@@ -376,7 +476,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                 INGRESAR AL DASHBOARD
               </button>
 
-              <div className="text-center pt-2 border-t border-slate-800">
+              <div className="flex flex-wrap items-center justify-center gap-3 pt-2 border-t border-slate-800">
                 <button
                   type="button"
                   onClick={() => {
@@ -385,7 +485,19 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   }}
                   className="text-xs text-slate-400 hover:text-sky-300 underline"
                 >
-                  Autocompletar credenciales demo (admin / admin123)
+                  Admin demo (admin / admin123)
+                </button>
+                <span className="text-slate-700">·</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAdminUser('maestro');
+                    setAdminPass('maestro123');
+                  }}
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-400 hover:text-indigo-300 underline"
+                >
+                  <Sparkles className="w-3 h-3" />
+                  Maestro SaaS (maestro / maestro123)
                 </button>
               </div>
             </form>
