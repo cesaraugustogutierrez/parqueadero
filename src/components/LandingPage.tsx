@@ -1,6 +1,5 @@
 import React from 'react';
 import {
-  ArrowRight,
   Building2,
   CalendarClock,
   Camera,
@@ -161,7 +160,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onGoToLogin }) => {
               computador.
             </p>
 
-            <div className="mt-8 flex flex-col sm:flex-row items-center justify-center gap-3">
+            <div className="mt-8 flex items-center justify-center">
               <a
                 href={WHATSAPP_URL}
                 target="_blank"
@@ -171,14 +170,6 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onGoToLogin }) => {
                 <MessageCircle className="h-5 w-5" />
                 Solicitar Demo por WhatsApp
               </a>
-              <button
-                type="button"
-                onClick={onGoToLogin}
-                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-2xl border border-slate-700 bg-slate-900 px-6 py-4 text-sm sm:text-base font-bold text-white transition hover:border-slate-600 hover:bg-slate-800"
-              >
-                Ingresar a mi Cuenta
-                <ArrowRight className="h-4 w-4 text-emerald-400" />
-              </button>
             </div>
 
             <div className="mt-8 grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-left max-w-2xl mx-auto">
