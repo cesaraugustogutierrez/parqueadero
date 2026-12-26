@@ -1,504 +1,556 @@
-import React, { useMemo, useState } from 'react';
-import { Building2, Delete, KeyRound, ShieldCheck, Sunrise, Sunset, Moon, Bike, Lock, Sparkles } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
 import {
-  DEFAULT_PARQUEADERO_ID,
-  type Parqueadero,
+  ArrowLeft,
+  Building2,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Loader2,
+  Lock,
+  MapPin,
+  Moon,
+  RefreshCw,
+  ShieldCheck,
+  Sunrise,
+  Sunset,
+  User,
+} from 'lucide-react';
+import {
   type Sede,
   type ShiftType,
   type Usuario,
 } from '../types/parking';
-import { isUserAllowedInSede, normalizeRestrictions } from '../utils/scheduler';
-import { resolveParqueaderoId } from '../utils/tenant';
 
-interface LoginScreenProps {
-  parqueaderos: Parqueadero[];
-  usuarios: Usuario[];
-  sedes: Sede[];
-  onOperatorLogin: (usuario: Usuario, sedeId: string, turno: ShiftType) => void;
-  onAdminLogin: (usuario: Usuario) => void;
-  onMasterLogin: (usuario: Usuario) => void;
+export interface LoginResult {
+  ok: boolean;
+  error?: string;
+  user?: Usuario;
+  sedes?: Sede[];
+  parqueaderoNombre?: string;
 }
 
-const SHIFT_OPTIONS: { value: ShiftType; label: string; horario: string; icon: React.ReactNode }[] = [
-  { value: 'MAÑANA', label: 'Mañana', horario: '6:00 AM - 2:00 PM', icon: <Sunrise className="w-5 h-5" /> },
-  { value: 'TARDE', label: 'Tarde', horario: '2:00 PM - 10:00 PM', icon: <Sunset className="w-5 h-5" /> },
-  { value: 'TRASNOCHO', label: 'Trasnocho', horario: '10:00 PM - 6:00 AM', icon: <Moon className="w-5 h-5" /> },
+interface LoginScreenProps {
+  onLogin: (username: string, password: string) => Promise<LoginResult>;
+  onCheckAuthStatus: () => Promise<{ ok: boolean; hasMaster?: boolean; error?: string }>;
+  onSetupMaster: (
+    username: string,
+    password: string,
+    nombre: string
+  ) => Promise<LoginResult>;
+  onOperatorStartShift: (usuario: Usuario, sedeId: string, turno: ShiftType) => void;
+  onCancelOperatorShift: () => void;
+  onBackToLanding: () => void;
+  pendingOperator?: {
+    user: Usuario;
+    sedes: Sede[];
+    parqueaderoNombre?: string;
+  } | null;
+}
+
+const SHIFT_OPTIONS: {
+  value: ShiftType;
+  label: string;
+  horario: string;
+  icon: React.ReactNode;
+}[] = [
+  {
+    value: 'MAÑANA',
+    label: 'Mañana',
+    horario: '6:00 AM - 2:00 PM',
+    icon: <Sunrise className="w-5 h-5" />,
+  },
+  {
+    value: 'TARDE',
+    label: 'Tarde',
+    horario: '2:00 PM - 10:00 PM',
+    icon: <Sunset className="w-5 h-5" />,
+  },
+  {
+    value: 'TRASNOCHO',
+    label: 'Trasnocho',
+    horario: '10:00 PM - 6:00 AM',
+    icon: <Moon className="w-5 h-5" />,
+  },
 ];
 
+function getDefaultSedeForOperator(user: Usuario, sedes: Sede[]): string {
+  const activeSedes = sedes.filter((s) => s.activa);
+  const pool = activeSedes.length > 0 ? activeSedes : sedes;
+  const preferred =
+    user.sede_default_id ||
+    user.restricciones_horario?.sede_principal_id ||
+    user.restricciones_horario?.sedes_permitidas?.[0];
+  if (preferred && pool.some((s) => s.id === preferred)) {
+    return preferred;
+  }
+  return pool[0]?.id || '';
+}
+
 export const LoginScreen: React.FC<LoginScreenProps> = ({
-  parqueaderos,
-  usuarios,
-  sedes,
-  onOperatorLogin,
-  onAdminLogin,
-  onMasterLogin,
+  onLogin,
+  onCheckAuthStatus,
+  onSetupMaster,
+  onOperatorStartShift,
+  onCancelOperatorShift,
+  onBackToLanding,
+  pendingOperator,
 }) => {
-  const [mode, setMode] = useState<'OPERADOR' | 'ADMIN'>('OPERADOR');
-  const activeParqueaderos = useMemo(
-    () => parqueaderos.filter((p) => p.estado !== 'SUSPENDIDO'),
-    [parqueaderos]
-  );
-  const [selectedParqueaderoId, setSelectedParqueaderoId] = useState<string>(
-    () => activeParqueaderos[0]?.id || parqueaderos[0]?.id || DEFAULT_PARQUEADERO_ID
-  );
-  const effectiveParqueaderoId = activeParqueaderos.some((p) => p.id === selectedParqueaderoId)
-    ? selectedParqueaderoId
-    : activeParqueaderos[0]?.id || DEFAULT_PARQUEADERO_ID;
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
 
-  const tenantOperadores = useMemo(
-    () =>
-      usuarios.filter(
-        (u) =>
-          u.rol === 'OPERADOR' &&
-          u.activo &&
-          resolveParqueaderoId(u.parqueadero_id) === effectiveParqueaderoId
-      ),
-    [usuarios, effectiveParqueaderoId]
-  );
+  // Detección única de configuración inicial (solo cuando no existe SUPER_ADMIN)
+  const [checkingMaster, setCheckingMaster] = useState(true);
+  const [needsMasterSetup, setNeedsMasterSetup] = useState(false);
+  const [setupUser, setSetupUser] = useState('admin');
+  const [setupNombre, setSetupNombre] = useState('César Gutiérrez (Administrador Maestro)');
+  const [setupPass, setSetupPass] = useState('');
+  const [setupPassConfirm, setSetupPassConfirm] = useState('');
 
-  const tenantSedes = useMemo(
-    () =>
-      sedes.filter(
-        (s) => s.activa && resolveParqueaderoId(s.parqueadero_id) === effectiveParqueaderoId
-      ),
-    [sedes, effectiveParqueaderoId]
-  );
-
-  const [pin, setPin] = useState('');
-  const [matchedOperator, setMatchedOperator] = useState<Usuario | null>(null);
-  const [selectedSedeId, setSelectedSedeId] = useState<string>(
-    () => tenantSedes[0]?.id || sedes[0]?.id || 'sede-1'
-  );
-  const effectiveSedeId = tenantSedes.some((s) => s.id === selectedSedeId)
-    ? selectedSedeId
-    : tenantSedes[0]?.id || '';
-
+  // Estado de apertura de turno para operador
+  const [selectedSedeId, setSelectedSedeId] = useState<string>('');
+  const [changingSede, setChangingSede] = useState(false);
   const [selectedShift, setSelectedShift] = useState<ShiftType>(() => {
     const h = new Date().getHours();
     if (h >= 6 && h < 14) return 'MAÑANA';
     if (h >= 14 && h < 22) return 'TARDE';
     return 'TRASNOCHO';
   });
-  const [error, setError] = useState('');
 
-  // Admin / Maestro state
-  const [adminUser, setAdminUser] = useState('admin');
-  const [adminPass, setAdminPass] = useState('');
-
-  const handleDigit = (digit: string) => {
-    setError('');
-    if (activeParqueaderos.length === 0) {
-      setError('No hay parqueaderos activos disponibles en este momento.');
-      return;
-    }
-    if (pin.length >= 4) return;
-    const nextPin = pin + digit;
-    setPin(nextPin);
-
-    if (nextPin.length === 4) {
-      const found = tenantOperadores.find((u) => u.pin === nextPin);
-      if (found) {
-        setMatchedOperator(found);
+  useEffect(() => {
+    let active = true;
+    setCheckingMaster(true);
+    void onCheckAuthStatus().then((res) => {
+      if (!active) return;
+      if (res.ok && res.hasMaster === false) {
+        setNeedsMasterSetup(true);
       } else {
-        setError('PIN incorrecto o colaborador inactivo en este parqueadero.');
-        setTimeout(() => setPin(''), 450);
+        setNeedsMasterSetup(false);
       }
+      setCheckingMaster(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [onCheckAuthStatus]);
+
+  useEffect(() => {
+    if (pendingOperator) {
+      setSelectedSedeId(getDefaultSedeForOperator(pendingOperator.user, pendingOperator.sedes));
+      setChangingSede(false);
+      setError('');
     }
-  };
+  }, [pendingOperator]);
 
-  const handleBackspace = () => {
-    setError('');
-    setPin((p) => p.slice(0, -1));
-  };
-
-  const handleStartShift = () => {
-    if (!matchedOperator || !effectiveSedeId) return;
-    onOperatorLogin(matchedOperator, effectiveSedeId, selectedShift);
-  };
-
-  const handleAdminSubmit = (e: React.FormEvent) => {
+  const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
-    const cleanUser = adminUser.trim().toLowerCase();
-
-    const master = usuarios.find(
-      (u) =>
-        u.rol === 'SUPER_ADMIN' &&
-        u.activo &&
-        u.usuario_admin?.trim().toLowerCase() === cleanUser &&
-        u.password_admin === adminPass
-    );
-    if (master) {
-      onMasterLogin(master);
+    const cleanUser = username.trim();
+    if (!cleanUser || !password) {
+      setError('Ingresa tu usuario y contraseña.');
       return;
     }
-
-    const admin = usuarios.find(
-      (u) =>
-        u.rol === 'ADMIN' &&
-        u.activo &&
-        u.usuario_admin?.trim().toLowerCase() === cleanUser &&
-        u.password_admin === adminPass
-    );
-    if (!admin) {
-      setError('Credenciales de administrador inválidas.');
+    setBusy(true);
+    const res = await onLogin(cleanUser, password);
+    setBusy(false);
+    if (!res.ok) {
+      setError(res.error || 'Usuario o contraseña incorrectos.');
       return;
     }
-
-    const pk = parqueaderos.find((p) => p.id === resolveParqueaderoId(admin.parqueadero_id));
-    if (pk && pk.estado === 'SUSPENDIDO') {
-      setError('Este parqueadero está suspendido. Comunícate con el administrador maestro.');
-      return;
-    }
-
-    onAdminLogin(admin);
+    setPassword('');
   };
 
-  return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-center px-4 py-6">
-      <div className="w-full max-w-md mx-auto">
-        {/* Branding */}
-        <div className="text-center mb-6">
-          <div className="inline-flex items-center justify-center w-16 h-16 rounded-2xl bg-emerald-500/15 border border-emerald-500/40 mb-3 shadow-lg shadow-emerald-950/50">
-            <Bike className="w-9 h-9 text-emerald-400" />
+  const handleSetupMasterSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    if (setupUser.trim().length < 3) {
+      setError('El usuario debe tener mínimo 3 caracteres.');
+      return;
+    }
+    if (setupPass.length < 8) {
+      setError('La contraseña debe tener mínimo 8 caracteres.');
+      return;
+    }
+    if (setupPass !== setupPassConfirm) {
+      setError('Las contraseñas no coinciden.');
+      return;
+    }
+    setBusy(true);
+    const res = await onSetupMaster(setupUser.trim(), setupPass, setupNombre.trim());
+    setBusy(false);
+    if (!res.ok) {
+      setError(res.error || 'No se pudo configurar el administrador maestro.');
+      return;
+    }
+    setNeedsMasterSetup(false);
+    setSetupPass('');
+    setSetupPassConfirm('');
+  };
+
+  // Paso 2 para OPERADOR: Sede asignada por defecto + botón "Cambiar sede" + selector de Turno
+  if (pendingOperator) {
+    const activeSedes = pendingOperator.sedes.filter((s) => s.activa);
+    const sedesDisponibles = activeSedes.length > 0 ? activeSedes : pendingOperator.sedes;
+    const currentSedeObj =
+      sedesDisponibles.find((s) => s.id === selectedSedeId) || sedesDisponibles[0];
+
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-center px-4 py-6">
+        <div className="w-full max-w-md mx-auto">
+          <div className="text-center mb-6">
+            <div className="inline-flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-emerald-500 to-teal-600 text-2xl font-black text-slate-950 shadow-lg shadow-emerald-500/25 mb-3">
+              P
+            </div>
+            <h1 className="text-2xl font-black text-white tracking-tight">Abrir Turno</h1>
+            <p className="text-xs text-slate-400 mt-1">
+              {pendingOperator.parqueaderoNombre || 'PARKITY'} · Bienvenido,{' '}
+              <span className="text-emerald-400 font-bold">{pendingOperator.user.nombre}</span>
+            </p>
           </div>
-          <h1 className="text-2xl font-black tracking-tight text-white">
-            PARK<span className="text-emerald-400">ITY</span>
-          </h1>
-          <p className="text-xs text-slate-400 mt-1">
-            Plataforma Multi-Parqueadero · Control Total · Backups Cloud
-          </p>
-        </div>
 
-        {/* Role switcher */}
-        <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-900 rounded-2xl border border-slate-800 mb-5">
-          <button
-            type="button"
-            onClick={() => {
-              setMode('OPERADOR');
-              setError('');
-            }}
-            className={`py-3 rounded-xl text-sm font-bold flex items-center justify-center gap-2 transition ${
-              mode === 'OPERADOR'
-                ? 'bg-emerald-500 text-slate-950 shadow'
-                : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            <KeyRound className="w-4 h-4" />
-            Operador (PIN)
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMode('ADMIN');
-              setMatchedOperator(null);
-              setPin('');
-              setError('');
-            }}
-            className={`py-3 rounded-xl text-sm font-bold flex items-center justify-center gap-2 transition ${
-              mode === 'ADMIN'
-                ? 'bg-sky-500 text-slate-950 shadow'
-                : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            <ShieldCheck className="w-4 h-4" />
-            Administrador
-          </button>
-        </div>
-
-        <div className="bg-slate-900/90 border border-slate-800 rounded-3xl p-5 shadow-2xl">
-          {mode === 'OPERADOR' && !matchedOperator && (
+          <div className="rounded-3xl border border-slate-800 bg-slate-900 p-6 shadow-2xl space-y-5">
+            {/* Sede asignada por defecto + botón Cambiar sede */}
             <div>
-              {activeParqueaderos.length > 1 ? (
-                <div className="mb-4">
-                  <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
-                    Parqueadero
-                  </label>
-                  <select
-                    value={effectiveParqueaderoId}
-                    onChange={(e) => {
-                      setSelectedParqueaderoId(e.target.value);
-                      setPin('');
-                      setError('');
-                    }}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm font-bold text-white focus:outline-none focus:border-emerald-400"
+              <div className="flex items-center justify-between mb-2">
+                <label className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                  Sede asignada
+                </label>
+                {sedesDisponibles.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setChangingSede((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] font-bold text-sky-300 transition hover:bg-sky-500/20"
                   >
-                    {activeParqueaderos.map((pk) => (
-                      <option key={pk.id} value={pk.id}>
-                        {pk.nombre} ({pk.ciudad})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              ) : activeParqueaderos.length === 1 ? (
-                <div className="mb-3 text-center">
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-[11px] font-bold text-emerald-300">
-                    <Building2 className="w-3.5 h-3.5" />
-                    {activeParqueaderos[0].nombre}
-                  </span>
+                    <RefreshCw className="w-3 h-3" />
+                    {changingSede ? 'Cerrar lista' : 'Cambiar sede'}
+                  </button>
+                )}
+              </div>
+
+              {currentSedeObj ? (
+                <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-3.5 flex items-center gap-3">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/20 text-emerald-400">
+                    <MapPin className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-black text-white truncate">
+                      {currentSedeObj.nombre}
+                    </div>
+                    <div className="text-[11px] text-slate-400 truncate">
+                      {currentSedeObj.direccion || 'Sede activa'}
+                    </div>
+                  </div>
+                  <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
                 </div>
               ) : (
-                <div className="mb-4 text-center text-xs font-semibold text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-xl py-2 px-3">
-                  Todos los parqueaderos se encuentran suspendidos.
+                <div className="rounded-2xl border border-rose-500/30 bg-rose-500/10 p-3.5 text-xs text-rose-300">
+                  No hay sedes activas configuradas en este parqueadero. Contacta a tu
+                  administrador.
                 </div>
               )}
 
-              <p className="text-center text-sm font-semibold text-slate-300 mb-4">
-                Ingresa tu PIN personal de 4 dígitos
-              </p>
-
-              {/* PIN dots */}
-              <div className="flex justify-center gap-4 mb-5">
-                {[0, 1, 2, 3].map((idx) => (
-                  <div
-                    key={idx}
-                    className={`w-12 h-14 rounded-2xl border-2 flex items-center justify-center text-2xl font-black transition-all ${
-                      pin.length > idx
-                        ? 'border-emerald-400 bg-emerald-500/15 text-emerald-300 scale-105'
-                        : 'border-slate-700 bg-slate-950 text-slate-600'
-                    }`}
-                  >
-                    {pin.length > idx ? '•' : ''}
-                  </div>
-                ))}
-              </div>
-
-              {error && (
-                <div className="mb-4 text-center text-xs font-semibold text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-xl py-2 px-3">
-                  {error}
-                </div>
-              )}
-
-              {/* Tactile Numeric Keypad */}
-              <div className="grid grid-cols-3 gap-2.5">
-                {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((digit) => (
-                  <button
-                    key={digit}
-                    type="button"
-                    onClick={() => handleDigit(digit)}
-                    className="h-16 rounded-2xl bg-slate-800/90 hover:bg-slate-700 active:scale-95 text-2xl font-black text-white border border-slate-700/80 transition"
-                  >
-                    {digit}
-                  </button>
-                ))}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPin('');
-                    setError('');
-                  }}
-                  className="h-16 rounded-2xl bg-slate-950 hover:bg-slate-800 active:scale-95 text-xs font-bold text-slate-400 border border-slate-800"
-                >
-                  LIMPIAR
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleDigit('0')}
-                  className="h-16 rounded-2xl bg-slate-800/90 hover:bg-slate-700 active:scale-95 text-2xl font-black text-white border border-slate-700/80 transition"
-                >
-                  0
-                </button>
-                <button
-                  type="button"
-                  onClick={handleBackspace}
-                  className="h-16 rounded-2xl bg-slate-950 hover:bg-slate-800 active:scale-95 flex items-center justify-center text-slate-300 border border-slate-800"
-                  aria-label="Borrar dígito"
-                >
-                  <Delete className="w-6 h-6" />
-                </button>
-              </div>
-
-              {/* Demo PINs helper */}
-              <div className="mt-5 pt-4 border-t border-slate-800">
-                <p className="text-[11px] text-slate-400 text-center mb-2">
-                  PINes de prueba rápidos (seed):
-                </p>
-                <div className="flex flex-wrap justify-center gap-1.5">
-                  {tenantOperadores.map((op) => (
-                    <button
-                      key={op.id}
-                      type="button"
-                      onClick={() => {
-                        setPin(op.pin || '');
-                        setMatchedOperator(op);
-                      }}
-                      className="text-[11px] px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700"
-                    >
-                      {op.nombre.split(' ')[0]}: <span className="font-mono font-bold text-emerald-400">{op.pin}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-          )}
-
-          {mode === 'OPERADOR' && matchedOperator && (
-            <div className="space-y-5">
-              <div className="flex items-center justify-between bg-emerald-500/10 border border-emerald-500/30 rounded-2xl p-3.5">
-                <div>
-                  <p className="text-xs text-emerald-300 font-semibold">Operador verificado</p>
-                  <p className="text-lg font-black text-white">{matchedOperator.nombre}</p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMatchedOperator(null);
-                    setPin('');
-                  }}
-                  className="text-xs font-bold text-slate-300 underline"
-                >
-                  Cambiar
-                </button>
-              </div>
-
-              {/* Selector Sede */}
-              <div>
-                <label className="text-xs font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5 mb-2">
-                  <Building2 className="w-4 h-4 text-emerald-400" />
-                  1. Selecciona tu Sede
-                </label>
-                <div className="grid grid-cols-1 gap-2">
-                  {tenantSedes.map((sede) => {
-                    const allowed = isUserAllowedInSede(matchedOperator, sede.id);
-                    const rest = normalizeRestrictions(matchedOperator.restricciones_horario);
+              {changingSede && sedesDisponibles.length > 1 && (
+                <div className="mt-2.5 space-y-1.5 rounded-2xl border border-slate-800 bg-slate-950 p-2.5">
+                  <p className="text-[11px] font-semibold text-slate-400 px-1">
+                    Selecciona otra sede si te trasladaron hoy:
+                  </p>
+                  {sedesDisponibles.map((s) => {
+                    const isSelected = s.id === (currentSedeObj?.id || '');
                     return (
                       <button
-                        key={sede.id}
+                        key={s.id}
                         type="button"
-                        onClick={() => setSelectedSedeId(sede.id)}
-                        className={`p-3.5 rounded-2xl border-2 text-left transition active:scale-[0.99] ${
-                          effectiveSedeId === sede.id
-                            ? 'border-emerald-400 bg-emerald-500/15 text-white'
-                            : 'border-slate-800 bg-slate-950 text-slate-300'
+                        onClick={() => {
+                          setSelectedSedeId(s.id);
+                          setChangingSede(false);
+                        }}
+                        className={`w-full text-left px-3 py-2.5 rounded-xl border text-xs font-bold transition flex items-center justify-between ${
+                          isSelected
+                            ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300'
+                            : 'border-slate-800 bg-slate-900 text-slate-300 hover:bg-slate-800'
                         }`}
                       >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-bold text-base">{sede.nombre}</span>
-                            <span
-                              className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
-                                rest.modalidad_sede === 'ROTATIVO'
-                                  ? 'bg-amber-500/20 text-amber-300'
-                                  : allowed
-                                  ? 'bg-emerald-500/20 text-emerald-300'
-                                  : 'bg-slate-800 text-slate-400'
-                              }`}
-                            >
-                              {rest.modalidad_sede === 'ROTATIVO'
-                                ? 'Rotativo'
-                                : allowed
-                                ? 'Sede fija'
-                                : 'Otra sede'}
-                            </span>
-                          </div>
-                          <div className="text-xs text-slate-400">{sede.direccion}</div>
-                        </button>
-                      );
-                    })}
+                        <span className="flex items-center gap-2 truncate">
+                          <Building2 className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate">{s.nombre}</span>
+                        </span>
+                        {isSelected && <CheckCircle2 className="w-4 h-4 shrink-0" />}
+                      </button>
+                    );
+                  })}
                 </div>
-              </div>
+              )}
+            </div>
 
-              {/* Selector Turno */}
-              <div>
-                <label className="text-xs font-bold uppercase tracking-wider text-slate-400 mb-2 block">
-                  2. Selecciona el Turno para Abrir Caja
-                </label>
-                <div className="grid grid-cols-3 gap-2">
-                  {SHIFT_OPTIONS.map((opt) => (
+            {/* Selector de Turno */}
+            <div>
+              <label className="block text-xs font-bold uppercase tracking-wider text-slate-400 mb-2">
+                Elige tu turno
+              </label>
+              <div className="grid grid-cols-1 gap-2">
+                {SHIFT_OPTIONS.map((opt) => {
+                  const active = selectedShift === opt.value;
+                  return (
                     <button
                       key={opt.value}
                       type="button"
                       onClick={() => setSelectedShift(opt.value)}
-                      className={`p-3 rounded-2xl border-2 flex flex-col items-center text-center gap-1 transition active:scale-95 ${
-                        selectedShift === opt.value
-                          ? 'border-emerald-400 bg-emerald-500/15 text-white'
-                          : 'border-slate-800 bg-slate-950 text-slate-400'
+                      className={`flex items-center justify-between rounded-2xl border px-4 py-3 text-left transition ${
+                        active
+                          ? 'border-emerald-500 bg-emerald-500/15 text-white shadow-lg shadow-emerald-500/10'
+                          : 'border-slate-800 bg-slate-950 text-slate-300 hover:border-slate-700'
                       }`}
                     >
-                      <div className={selectedShift === opt.value ? 'text-emerald-400' : 'text-slate-500'}>
-                        {opt.icon}
+                      <div className="flex items-center gap-3">
+                        <span className={active ? 'text-emerald-400' : 'text-slate-500'}>
+                          {opt.icon}
+                        </span>
+                        <div>
+                          <div className="text-sm font-extrabold">{opt.label}</div>
+                          <div className="text-[11px] text-slate-400">{opt.horario}</div>
+                        </div>
                       </div>
-                      <span className="text-xs font-black">{opt.label}</span>
-                      <span className="text-[10px] text-slate-400 leading-tight">{opt.horario}</span>
+                      <div
+                        className={`h-4 w-4 rounded-full border-2 flex items-center justify-center ${
+                          active ? 'border-emerald-400 bg-emerald-400' : 'border-slate-600'
+                        }`}
+                      />
                     </button>
-                  ))}
-                </div>
+                  );
+                })}
               </div>
+            </div>
 
+            <div className="flex flex-col gap-2 pt-1">
               <button
                 type="button"
-                onClick={handleStartShift}
-                className="w-full py-4 rounded-2xl bg-emerald-500 hover:bg-emerald-400 active:scale-[0.98] text-slate-950 font-black text-base shadow-lg shadow-emerald-500/20 transition"
+                disabled={!currentSedeObj}
+                onClick={() => {
+                  if (!currentSedeObj) return;
+                  onOperatorStartShift(pendingOperator.user, currentSedeObj.id, selectedShift);
+                }}
+                className="w-full rounded-2xl bg-emerald-500 py-3.5 text-sm font-black text-slate-950 shadow-lg shadow-emerald-500/25 transition hover:bg-emerald-400 disabled:opacity-50"
               >
-                ABRIR CAJA Y COMENZAR
+                Iniciar Turno en {currentSedeObj?.nombre || 'Sede'}
+              </button>
+              <button
+                type="button"
+                onClick={onCancelOperatorShift}
+                className="w-full rounded-xl border border-slate-800 bg-slate-950 py-2.5 text-xs font-bold text-slate-400 hover:text-white"
+              >
+                Cerrar sesión y cambiar de usuario
               </button>
             </div>
-          )}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
-          {mode === 'ADMIN' && (
-            <form onSubmit={handleAdminSubmit} className="space-y-4">
-              <div className="flex items-center gap-2 text-sky-400 mb-1">
-                <Lock className="w-5 h-5" />
-                <span className="text-sm font-bold">Panel Admin Parqueadero o Administrador Maestro</span>
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-center px-4 py-8">
+      <div className="w-full max-w-md mx-auto">
+        <button
+          type="button"
+          onClick={onBackToLanding}
+          className="mb-5 inline-flex items-center gap-1.5 text-xs font-bold text-slate-400 hover:text-emerald-400 transition"
+        >
+          <ArrowLeft className="w-4 h-4" />
+          Volver a PARKITY
+        </button>
+
+        {/* Branding */}
+        <div className="text-center mb-6">
+          <div className="inline-flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-emerald-500 to-teal-600 text-2xl font-black text-slate-950 shadow-lg shadow-emerald-500/25 mb-3">
+            P
+          </div>
+          <h1 className="text-2xl font-black tracking-tight text-white">PARKITY</h1>
+          <p className="text-xs text-slate-400 mt-1">
+            Acceso seguro para Administradores y Colaboradores
+          </p>
+        </div>
+
+        <div className="rounded-3xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
+          {checkingMaster ? (
+            <div className="py-10 flex flex-col items-center justify-center gap-3 text-slate-400">
+              <Loader2 className="w-7 h-7 animate-spin text-emerald-400" />
+              <p className="text-xs font-semibold">Conectando con servidor seguro...</p>
+            </div>
+          ) : needsMasterSetup ? (
+            <form onSubmit={(e) => void handleSetupMasterSubmit(e)} className="space-y-4">
+              <div className="rounded-2xl border border-indigo-500/30 bg-indigo-500/10 p-3.5 text-xs text-indigo-200">
+                <div className="flex items-center gap-2 font-black text-indigo-300 mb-1">
+                  <ShieldCheck className="w-4 h-4" />
+                  Configuración Inicial (Una sola vez)
+                </div>
+                <p className="text-[11px] leading-relaxed text-indigo-200/90">
+                  Tu base de datos está lista para producción. Define ahora la contraseña segura del
+                  Administrador Maestro. Se cifrará directamente en tu Google Apps Script privado.
+                </p>
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-slate-400 mb-1.5">Usuario</label>
+                <label className="block text-xs font-bold text-slate-300 mb-1.5">
+                  Nombre completo
+                </label>
                 <input
                   type="text"
-                  value={adminUser}
-                  onChange={(e) => setAdminUser(e.target.value)}
-                  className="w-full px-4 py-3.5 rounded-2xl bg-slate-950 border border-slate-700 text-white font-semibold focus:outline-none focus:border-sky-400"
-                  placeholder="admin"
+                  required
+                  value={setupNombre}
+                  onChange={(e) => setSetupNombre(e.target.value)}
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-emerald-500 focus:outline-none"
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-slate-400 mb-1.5">Contraseña</label>
+                <label className="block text-xs font-bold text-slate-300 mb-1.5">
+                  Usuario Maestro
+                </label>
+                <input
+                  type="text"
+                  required
+                  autoComplete="username"
+                  value={setupUser}
+                  onChange={(e) => setSetupUser(e.target.value)}
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-300 mb-1.5">
+                  Contraseña segura (mín. 8 caracteres)
+                </label>
                 <input
                   type="password"
-                  value={adminPass}
-                  onChange={(e) => setAdminPass(e.target.value)}
-                  className="w-full px-4 py-3.5 rounded-2xl bg-slate-950 border border-slate-700 text-white font-semibold focus:outline-none focus:border-sky-400"
+                  required
+                  minLength={8}
+                  autoComplete="new-password"
+                  value={setupPass}
+                  onChange={(e) => setSetupPass(e.target.value)}
                   placeholder="••••••••"
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-300 mb-1.5">
+                  Confirmar contraseña
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  autoComplete="new-password"
+                  value={setupPassConfirm}
+                  onChange={(e) => setSetupPassConfirm(e.target.value)}
+                  placeholder="••••••••"
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-emerald-500 focus:outline-none"
                 />
               </div>
 
               {error && (
-                <div className="text-xs font-semibold text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-xl py-2 px-3">
+                <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs font-semibold text-rose-300">
                   {error}
                 </div>
               )}
 
               <button
                 type="submit"
-                className="w-full py-4 rounded-2xl bg-sky-500 hover:bg-sky-400 active:scale-[0.98] text-slate-950 font-black text-base transition"
+                disabled={busy}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-2xl bg-emerald-500 py-3.5 text-sm font-black text-slate-950 shadow-lg shadow-emerald-500/25 transition hover:bg-emerald-400 disabled:opacity-60"
               >
-                INGRESAR AL DASHBOARD
+                {busy ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Cifrando y guardando...
+                  </>
+                ) : (
+                  <>
+                    <KeyRound className="w-4 h-4" />
+                    Activar Administrador Maestro
+                  </>
+                )}
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={(e) => void handleLoginSubmit(e)} className="space-y-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-300 mb-1.5">Usuario</label>
+                <div className="relative">
+                  <User className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500" />
+                  <input
+                    type="text"
+                    required
+                    autoFocus
+                    autoComplete="username"
+                    value={username}
+                    onChange={(e) => {
+                      setUsername(e.target.value);
+                      setError('');
+                    }}
+                    placeholder="Ingresa tu usuario"
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 pl-10 pr-3.5 py-3 text-sm text-white placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-300 mb-1.5">Contraseña</label>
+                <div className="relative">
+                  <Lock className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500" />
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    autoComplete="current-password"
+                    value={password}
+                    onChange={(e) => {
+                      setPassword(e.target.value);
+                      setError('');
+                    }}
+                    placeholder="••••••••"
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 pl-10 pr-11 py-3 text-sm text-white placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((v) => !v)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                    aria-label="Mostrar u ocultar contraseña"
+                  >
+                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              {error && (
+                <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs font-semibold text-rose-300">
+                  {error}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={busy}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-2xl bg-emerald-500 py-3.5 text-sm font-black text-slate-950 shadow-lg shadow-emerald-500/25 transition hover:bg-emerald-400 disabled:opacity-60"
+              >
+                {busy ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Verificando credenciales...
+                  </>
+                ) : (
+                  <>
+                    <Lock className="w-4 h-4" />
+                    Iniciar Sesión
+                  </>
+                )}
               </button>
 
-              <div className="flex flex-wrap items-center justify-center gap-3 pt-2 border-t border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAdminUser('admin');
-                    setAdminPass('admin123');
-                  }}
-                  className="text-xs text-slate-400 hover:text-sky-300 underline"
-                >
-                  Admin demo (admin / admin123)
-                </button>
-                <span className="text-slate-700">·</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAdminUser('maestro');
-                    setAdminPass('maestro123');
-                  }}
-                  className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-400 hover:text-indigo-300 underline"
-                >
-                  <Sparkles className="w-3 h-3" />
-                  Maestro SaaS (maestro / maestro123)
-                </button>
+              <div className="pt-2 flex items-center justify-center gap-1.5 text-[11px] text-slate-500">
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
+                <span>Autenticación cifrada en servidor privado</span>
               </div>
             </form>
           )}

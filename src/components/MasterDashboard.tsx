@@ -68,7 +68,7 @@ interface MasterDashboardProps {
   onUpdateMasterCredentials: (
     usuarioAdmin: string,
     passwordAdmin: string
-  ) => { ok: boolean; error?: string };
+  ) => Promise<{ ok: boolean; error?: string }>;
   onUpdateBackupConfig: (partial: Partial<BackupConfig>) => void;
   onFetchGasBackupStatus: () => Promise<{
     ok: boolean;
@@ -186,9 +186,11 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
   } | null>(null);
   const restoreFileRef = useRef<HTMLInputElement | null>(null);
 
-  // Credenciales maestro
-  const [masterUserInput, setMasterUserInput] = useState(master.usuario_admin || 'maestro');
-  const [masterPassInput, setMasterPassInput] = useState(master.password_admin || '');
+  // Credenciales maestro (nunca se prellena contraseña desde el frontend)
+  const [masterUserInput, setMasterUserInput] = useState(
+    master.usuario || master.usuario_admin || 'admin'
+  );
+  const [masterPassInput, setMasterPassInput] = useState('');
   const [masterCredMsg, setMasterCredMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const summary = useMemo(
@@ -304,8 +306,8 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
     setPkProximoPago(pk.fecha_proximo_pago);
     setPkNotas(pk.notas);
     setPkAdminNombre(metrics?.adminUser?.nombre || '');
-    setPkAdminUser(metrics?.adminUser?.usuario_admin || '');
-    setPkAdminPass(metrics?.adminUser?.password_admin || '');
+    setPkAdminUser(metrics?.adminUser?.usuario || metrics?.adminUser?.usuario_admin || '');
+    setPkAdminPass('');
     setPkModalOpen(true);
   };
 
@@ -748,7 +750,10 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                               {pk.ultimo_pago_fecha || 'Pendiente'}
                             </span>
                             <span className="block text-[10px] text-slate-500">
-                              Admin: {metrics?.adminUser?.usuario_admin || 'Sin admin'}
+                              Admin:{' '}
+                              {metrics?.adminUser?.usuario ||
+                                metrics?.adminUser?.usuario_admin ||
+                                'Sin admin'}
                             </span>
                           </div>
                           <div>
@@ -1155,12 +1160,16 @@ export const MasterDashboard: React.FC<MasterDashboardProps> = ({
                       </p>
                     )}
                     <button
-                      onClick={() => {
-                        const res = onUpdateMasterCredentials(masterUserInput, masterPassInput);
+                      onClick={async () => {
+                        const res = await onUpdateMasterCredentials(
+                          masterUserInput,
+                          masterPassInput
+                        );
+                        if (res.ok) setMasterPassInput('');
                         setMasterCredMsg({
                           ok: res.ok,
                           text: res.ok
-                            ? 'Credenciales maestras actualizadas.'
+                            ? 'Credenciales maestras actualizadas y cifradas en servidor.'
                             : res.error || 'Error al actualizar.',
                         });
                       }}

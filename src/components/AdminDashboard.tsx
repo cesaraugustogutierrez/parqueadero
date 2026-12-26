@@ -137,7 +137,7 @@ interface AdminDashboardProps {
   onDeleteMensualidad: (id: string) => void;
   onUpdateGasConfig: (config: Partial<GasConfig>) => void;
   onBulkSyncToGas: () => Promise<{ ok: boolean; message: string }>;
-  onResetSeed: () => void;
+  onSyncFromGas: () => Promise<{ ok: boolean; message: string }>;
   onLogout: () => void;
 }
 
@@ -163,7 +163,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onDeleteMensualidad,
   onUpdateGasConfig,
   onBulkSyncToGas,
-  onResetSeed,
+  onSyncFromGas,
   onLogout,
 }) => {
   const [sedeFilter, setSedeFilter] = useState<'ALL' | string>('ALL');
@@ -177,7 +177,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   // CRUD Colaboradores state
   const [empId, setEmpId] = useState<string | undefined>(undefined);
   const [empNombre, setEmpNombre] = useState('');
-  const [empPin, setEmpPin] = useState('');
+  const [empUsuario, setEmpUsuario] = useState('');
+  const [empPassword, setEmpPassword] = useState('');
   const [empActivo, setEmpActivo] = useState(true);
   const [empCedula, setEmpCedula] = useState('');
   const [empTelefono, setEmpTelefono] = useState('');
@@ -410,10 +411,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   // Handlers CRUD Colaboradores
   const resetEmployeeForm = () => {
-    const defaultSedeId = db.sedes[0]?.id || 'sede-1';
+    const defaultSedeId = db.sedes[0]?.id || '';
     setEmpId(undefined);
     setEmpNombre('');
-    setEmpPin('');
+    setEmpUsuario('');
+    setEmpPassword('');
     setEmpActivo(true);
     setEmpCedula('');
     setEmpTelefono('');
@@ -437,17 +439,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const handleSaveEmployee = (e: React.FormEvent) => {
     e.preventDefault();
     setEmpError('');
+    const sedeDefaultFinal = empSedePrincipal || db.sedes[0]?.id || '';
     const sedePrincipalFinal =
-      empModalidadSede === 'SEDE_FIJA' ? empSedePrincipal || db.sedes[0]?.id || 'sede-1' : '';
+      empModalidadSede === 'SEDE_FIJA' ? sedeDefaultFinal : sedeDefaultFinal;
     const sedesPermitidasFinal =
       empModalidadSede === 'SEDE_FIJA'
-        ? [sedePrincipalFinal]
+        ? sedePrincipalFinal
+          ? [sedePrincipalFinal]
+          : []
         : empSedesRotativas;
 
     const res = onUpsertEmployee({
       id: empId,
       nombre: empNombre,
-      pin: empPin,
+      usuario: empUsuario,
+      password: empPassword || undefined,
+      sede_default_id: sedeDefaultFinal,
       activo: empActivo,
       cedula: empCedula,
       telefono: empTelefono,
@@ -477,11 +484,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   const handleEditEmployee = (u: Usuario) => {
-    const defaultSedeId = db.sedes[0]?.id || 'sede-1';
+    const defaultSedeId = db.sedes[0]?.id || '';
     const rest = normalizeRestrictions(u.restricciones_horario, defaultSedeId);
     setEmpId(u.id);
     setEmpNombre(u.nombre);
-    setEmpPin(u.pin || '');
+    setEmpUsuario(u.usuario || u.usuario_admin || '');
+    setEmpPassword('');
     setEmpActivo(u.activo);
     setEmpCedula(u.cedula || '');
     setEmpTelefono(u.telefono || '');
@@ -1061,33 +1069,46 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <div>
                     <label className="block text-xs font-bold text-slate-400 mb-1">
-                      PIN (4 dígitos) *
+                      Usuario de Acceso *
                     </label>
                     <input
                       type="text"
-                      maxLength={4}
-                      inputMode="numeric"
-                      value={empPin}
-                      onChange={(e) => setEmpPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                      placeholder="5555"
-                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-emerald-400 font-mono text-lg font-black tracking-widest"
+                      value={empUsuario}
+                      onChange={(e) =>
+                        setEmpUsuario(e.target.value.toLowerCase().replace(/\s+/g, ''))
+                      }
+                      placeholder="ej. andres.gomez"
+                      className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-emerald-400 font-mono text-xs font-bold"
                     />
                   </div>
                   <div>
                     <label className="block text-xs font-bold text-slate-400 mb-1">
-                      Cargo Principal
+                      {empId ? 'Nueva Contraseña (opcional)' : 'Contraseña Inicial *'}
                     </label>
                     <input
-                      type="text"
-                      value={empCargo}
-                      onChange={(e) => setEmpCargo(e.target.value)}
-                      placeholder="Cajero / Aparcador"
+                      type="password"
+                      value={empPassword}
+                      onChange={(e) => setEmpPassword(e.target.value)}
+                      placeholder={empId ? 'Dejar vacío para mantener' : 'Mín. 6 caracteres'}
                       className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs font-semibold"
                     />
                   </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-400 mb-1">
+                    Cargo Principal
+                  </label>
+                  <input
+                    type="text"
+                    value={empCargo}
+                    onChange={(e) => setEmpCargo(e.target.value)}
+                    placeholder="Cajero / Aparcador"
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-white text-xs font-semibold"
+                  />
                 </div>
               </div>
 
@@ -1424,8 +1445,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           </div>
                           <div className="text-xs text-slate-400 mt-1 flex flex-wrap gap-x-3 gap-y-0.5">
                             <span>
-                              PIN:{' '}
-                              <span className="font-mono font-bold text-emerald-400">{op.pin}</span>
+                              Usuario:{' '}
+                              <span className="font-mono font-bold text-emerald-400">
+                                @{op.usuario || op.usuario_admin || 'sin-usuario'}
+                              </span>
                             </span>
                             {op.cedula && <span>CC: {op.cedula}</span>}
                             {op.eps && <span>EPS: {op.eps}</span>}
@@ -1862,25 +1885,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               )}
             </div>
 
-            {isMasterSupportMode && (
-              <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 space-y-4">
-                <h2 className="font-black text-base text-white">Datos de Prueba (Seed)</h2>
-                <p className="text-xs text-slate-400 leading-relaxed">
-                  Solo visible en Modo Soporte Maestro. Restaura toda la base local a los datos iniciales de demostración.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onResetSeed();
-                    notify('Datos de prueba (seed) restaurados.');
-                  }}
-                  className="px-4 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white font-bold text-xs flex items-center gap-2"
-                >
-                  <RotateCcw className="w-4 h-4 text-amber-400" />
-                  Restaurar Datos de Prueba (Seed)
-                </button>
-              </div>
-            )}
+            <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 space-y-4">
+              <h2 className="font-black text-base text-white">Actualizar desde la Nube</h2>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Descarga la última información guardada en Google Sheets para este parqueadero.
+              </p>
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await onSyncFromGas();
+                  notify(res.message);
+                }}
+                className="px-4 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white font-bold text-xs flex items-center gap-2"
+              >
+                <RotateCcw className="w-4 h-4 text-emerald-400" />
+                Descargar Datos Actualizados de la Nube
+              </button>
+            </div>
           </div>
         )}
       </main>

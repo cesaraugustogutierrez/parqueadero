@@ -1,12 +1,20 @@
 /**
- * PARKITY - Backend Google Apps Script (REST API para PWA Multi-Parqueadero + Backups)
- * Hoja de Cálculo vinculada: 1DZZFVlA_nCvy_d5xpBwR8I4BkcmiwwrVz6AmgjgYfxY
+ * PARKITY - Google Apps Script (Web App + API Segura Multi-Parqueadero + Backups)
+ * Script ID: 1GJjE_d8HEdC614dHzpgW8wmAUTseoSl-9PYO-bqFm5uv9PC43-Xa3UYD
+ *
+ * Seguridad:
+ * - Contraseñas cifradas con SHA-256 iterado + salt único por usuario + pepper privado en ScriptProperties.
+ * - Sesiones autenticadas con token HMAC-SHA256 firmado (24h).
+ * - Ningún endpoint público devuelve datos ni hashes de contraseñas.
+ * - Aislamiento estricto por parqueadero_id en el servidor.
  */
 
-const SPREADSHEET_ID = '1DZZFVlA_nCvy_d5xpBwR8I4BkcmiwwrVz6AmgjgYfxY';
+const DB_NAME = 'MotoPark_Pro_BaseDeDatos';
 const DRIVE_FOLDER_NAME = 'MotoPark_Evidencias';
 const BACKUP_FOLDER_NAME = 'PARKITY_Backups';
 const SCRIPT_EDITOR_URL = 'https://script.google.com/d/1GJjE_d8HEdC614dHzpgW8wmAUTseoSl-9PYO-bqFm5uv9PC43-Xa3UYD/edit';
+const TOKEN_TTL_MS = 24 * 60 * 60 * 1000; // 24 horas
+const HASH_ITERATIONS = 250;
 
 const SCHEMAS = {
   parqueaderos: [
@@ -22,8 +30,8 @@ const SCHEMAS = {
   sedes: ['id', 'nombre', 'direccion', 'telefono', 'activa', 'parqueadero_id'],
   pisos: ['id', 'sede_id', 'tipo', 'codigo', 'numero', 'nombre', 'capacidad', 'parqueadero_id'],
   usuarios: [
-    'id', 'nombre', 'rol', 'pin', 'usuario_admin', 'password_admin', 'activo', 'creado_en',
-    'cedula', 'telefono', 'direccion', 'tipo_sangre',
+    'id', 'nombre', 'rol', 'usuario', 'password_hash', 'password_salt', 'activo', 'creado_en',
+    'sede_default_id', 'cedula', 'telefono', 'direccion', 'tipo_sangre',
     'contacto_emergencia_nombre', 'contacto_emergencia_parentesco', 'contacto_emergencia_telefono',
     'eps', 'fecha_ingreso', 'cargo', 'observaciones', 'restricciones_json', 'parqueadero_id'
   ],
@@ -74,8 +82,225 @@ const SCHEMAS = {
   ]
 };
 
+const OPERATOR_ALLOWED_TABLES = {
+  turnos: true,
+  tickets: true,
+  mensualidades: true,
+  pagos_mensualidad: true,
+  gastos: true
+};
+
+const ADMIN_ALLOWED_TABLES = {
+  sedes: true,
+  pisos: true,
+  usuarios: true,
+  turnos: true,
+  tickets: true,
+  mensualidades: true,
+  pagos_mensualidad: true,
+  gastos: true,
+  horarios_config: true,
+  programacion_mensual: true,
+  tarifas_vehiculos: true
+};
+
+// ============================================================================
+// SEGURIDAD: HASHING, SALT, PEPPER Y TOKENS HMAC-SHA256
+// ============================================================================
+
+function getAuthSecret() {
+  const props = PropertiesService.getScriptProperties();
+  let secret = props.getProperty('AUTH_SECRET');
+  if (!secret || secret.length < 32) {
+    secret =
+      Utilities.getUuid().replace(/-/g, '') +
+      Utilities.getUuid().replace(/-/g, '') +
+      String(Date.now());
+    props.setProperty('AUTH_SECRET', secret);
+  }
+  return secret;
+}
+
+function bytesToHex(bytes) {
+  return bytes
+    .map(function (b) {
+      const v = b < 0 ? b + 256 : b;
+      return (v < 16 ? '0' : '') + v.toString(16);
+    })
+    .join('');
+}
+
+function base64UrlEncode(input) {
+  const encoded =
+    typeof input === 'string'
+      ? Utilities.base64EncodeWebSafe(input, Utilities.Charset.UTF_8)
+      : Utilities.base64EncodeWebSafe(input);
+  return encoded.replace(/=+$/, '');
+}
+
+function base64UrlDecodeString(str) {
+  let padded = str;
+  while (padded.length % 4 !== 0) {
+    padded += '=';
+  }
+  const bytes = Utilities.base64DecodeWebSafe(padded);
+  return Utilities.newBlob(bytes).getDataAsString('UTF-8');
+}
+
+function constantTimeEquals(a, b) {
+  const sa = String(a || '');
+  const sb = String(b || '');
+  if (sa.length !== sb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < sa.length; i++) {
+    diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function generateSalt() {
+  return Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '').slice(0, 16);
+}
+
+function hashPassword(plainPassword, salt) {
+  const secret = getAuthSecret();
+  let digest = salt + ':' + secret + ':' + String(plainPassword);
+  for (let i = 0; i < HASH_ITERATIONS; i++) {
+    const raw = Utilities.computeDigest(
+      Utilities.DigestAlgorithm.SHA_256,
+      digest + ':' + salt + ':' + i,
+      Utilities.Charset.UTF_8
+    );
+    digest = bytesToHex(raw);
+  }
+  return 'sha256$' + HASH_ITERATIONS + '$' + digest;
+}
+
+function verifyPassword(plainPassword, storedHash, storedSalt) {
+  if (!plainPassword || !storedHash || !storedSalt) return false;
+  const computed = hashPassword(plainPassword, storedSalt);
+  return constantTimeEquals(computed, storedHash);
+}
+
+function createSessionToken(user) {
+  const now = Date.now();
+  const payload = {
+    uid: String(user.id),
+    rol: String(user.rol),
+    pkId: user.rol === 'SUPER_ADMIN' ? '' : String(user.parqueadero_id || ''),
+    iat: now,
+    exp: now + TOKEN_TTL_MS
+  };
+  const payloadB64 = base64UrlEncode(JSON.stringify(payload));
+  const sigBytes = Utilities.computeHmacSha256Signature(payloadB64, getAuthSecret());
+  const sigB64 = base64UrlEncode(sigBytes);
+  return payloadB64 + '.' + sigB64;
+}
+
+function verifySessionToken(token) {
+  if (!token || typeof token !== 'string' || token.indexOf('.') === -1) {
+    return { ok: false, error: 'Sesión inválida o no iniciada.' };
+  }
+  const parts = token.split('.');
+  if (parts.length !== 2) {
+    return { ok: false, error: 'Token malformado.' };
+  }
+  const payloadB64 = parts[0];
+  const sigB64 = parts[1];
+  const expectedSig = base64UrlEncode(
+    Utilities.computeHmacSha256Signature(payloadB64, getAuthSecret())
+  );
+  if (!constantTimeEquals(sigB64, expectedSig)) {
+    return { ok: false, error: 'Firma de sesión inválida.' };
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(base64UrlDecodeString(payloadB64));
+  } catch (_err) {
+    return { ok: false, error: 'Token corrupto.' };
+  }
+
+  if (!payload.exp || Date.now() > Number(payload.exp)) {
+    return { ok: false, error: 'Tu sesión expiró. Inicia sesión nuevamente.' };
+  }
+
+  const usuarios = readTable('usuarios');
+  const user = usuarios.find(function (u) {
+    return String(u.id) === String(payload.uid);
+  });
+  if (!user || !isTruthy(user.activo)) {
+    return { ok: false, error: 'Usuario inactivo o no encontrado.' };
+  }
+
+  if (user.rol !== 'SUPER_ADMIN') {
+    const parqueaderos = readTable('parqueaderos');
+    const pk = parqueaderos.find(function (p) {
+      return String(p.id) === String(user.parqueadero_id || '');
+    });
+    if (pk && String(pk.estado).toUpperCase() === 'SUSPENDIDO') {
+      return {
+        ok: false,
+        error: 'Este parqueadero se encuentra suspendido. Contacta al administrador maestro.'
+      };
+    }
+  }
+
+  return { ok: true, user: user, payload: payload };
+}
+
+function sanitizeUser(u) {
+  if (!u) return null;
+  const clean = {};
+  Object.keys(u).forEach(function (k) {
+    if (
+      k === 'password_hash' ||
+      k === 'password_salt' ||
+      k === 'password_admin' ||
+      k === 'password' ||
+      k === 'pin'
+    ) {
+      return;
+    }
+    clean[k] = u[k];
+  });
+  clean.usuario = String(u.usuario || u.usuario_admin || '').trim();
+  clean.activo = isTruthy(u.activo);
+  return clean;
+}
+
+function isTruthy(val) {
+  return val === true || val === 'true' || val === 'TRUE' || val === 1 || val === '1';
+}
+
+// ============================================================================
+// UTILIDADES DE SPREADSHEET Y DRIVE
+// ============================================================================
+
 function getSpreadsheet() {
-  return SpreadsheetApp.openById(SPREADSHEET_ID);
+  const props = PropertiesService.getScriptProperties();
+  const savedId = props.getProperty('SPREADSHEET_ID');
+  if (savedId) {
+    try {
+      return SpreadsheetApp.openById(savedId);
+    } catch (_err) {
+      // Si fue eliminada, se busca o se crea abajo
+    }
+  }
+  const active = SpreadsheetApp.getActiveSpreadsheet();
+  if (active) {
+    props.setProperty('SPREADSHEET_ID', active.getId());
+    return active;
+  }
+  const files = DriveApp.getFilesByName(DB_NAME);
+  if (files.hasNext()) {
+    const ss = SpreadsheetApp.open(files.next());
+    props.setProperty('SPREADSHEET_ID', ss.getId());
+    return ss;
+  }
+  const created = SpreadsheetApp.create(DB_NAME);
+  props.setProperty('SPREADSHEET_ID', created.getId());
+  return created;
 }
 
 function getBackupFolder() {
@@ -86,6 +311,34 @@ function getBackupFolder() {
   return DriveApp.createFolder(BACKUP_FOLDER_NAME);
 }
 
+function ensureSheetHeaders(sheet, expectedHeaders) {
+  const lastCol = sheet.getLastColumn();
+  if (lastCol === 0 || sheet.getLastRow() === 0) {
+    sheet.getRange(1, 1, 1, expectedHeaders.length).setValues([expectedHeaders]);
+    sheet.getRange(1, 1, 1, expectedHeaders.length).setFontWeight('bold');
+    sheet.setFrozenRows(1);
+    return expectedHeaders;
+  }
+
+  const currentHeaders = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (h) {
+    return String(h || '').trim();
+  });
+
+  const missing = expectedHeaders.filter(function (h) {
+    return currentHeaders.indexOf(h) === -1;
+  });
+
+  if (missing.length > 0) {
+    const merged = currentHeaders.concat(missing);
+    sheet.getRange(1, 1, 1, merged.length).setValues([merged]);
+    sheet.getRange(1, 1, 1, merged.length).setFontWeight('bold');
+    sheet.setFrozenRows(1);
+    return merged;
+  }
+
+  return currentHeaders;
+}
+
 function inicializarBaseDeDatos() {
   const ss = getSpreadsheet();
   Object.keys(SCHEMAS).forEach(function (sheetName) {
@@ -93,23 +346,124 @@ function inicializarBaseDeDatos() {
     if (!sheet) {
       sheet = ss.insertSheet(sheetName);
     }
-    const headers = SCHEMAS[sheetName];
-    const currentLastCol = sheet.getLastColumn();
-    const firstRow = sheet.getRange(1, 1, 1, headers.length).getValues()[0];
-    const needsHeaderUpdate =
-      !firstRow[0] ||
-      currentLastCol < headers.length ||
-      headers.some(function (h, idx) {
-        return firstRow[idx] !== h;
-      });
-    if (needsHeaderUpdate) {
-      sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
-      sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');
-      sheet.setFrozenRows(1);
-    }
+    ensureSheetHeaders(sheet, SCHEMAS[sheetName]);
   });
   return { ok: true, spreadsheetUrl: ss.getUrl(), spreadsheetId: ss.getId() };
 }
+
+function configurarSuperAdmin(nuevaClave, nuevoUsuario) {
+  const password = String(nuevaClave || '').trim();
+  const username = String(nuevoUsuario || 'admin').trim().toLowerCase();
+  if (password.length < 8) {
+    throw new Error('La contraseña debe tener mínimo 8 caracteres.');
+  }
+  inicializarBaseDeDatos();
+  const usuarios = readTable('usuarios');
+  const existing = usuarios.find(function (u) {
+    return u.rol === 'SUPER_ADMIN';
+  });
+
+  const salt = generateSalt();
+  const hash = hashPassword(password, salt);
+
+  const masterRecord = existing
+    ? Object.assign({}, existing, {
+        usuario: username,
+        password_hash: hash,
+        password_salt: salt,
+        activo: true
+      })
+    : {
+        id: 'usr-master',
+        nombre: 'César Gutiérrez (Administrador Maestro)',
+        rol: 'SUPER_ADMIN',
+        usuario: username,
+        password_hash: hash,
+        password_salt: salt,
+        activo: true,
+        creado_en: new Date().toISOString(),
+        parqueadero_id: ''
+      };
+
+  upsertRow('usuarios', masterRecord);
+  return { ok: true, usuario: username, id: masterRecord.id };
+}
+
+function limpiarBaseDeDatosProduccion() {
+  const ss = getSpreadsheet();
+  Object.keys(SCHEMAS).forEach(function (sheetName) {
+    let sheet = ss.getSheetByName(sheetName);
+    if (!sheet) {
+      sheet = ss.insertSheet(sheetName);
+    }
+    const headers = SCHEMAS[sheetName];
+    sheet.clearContents();
+    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+    sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');
+    sheet.setFrozenRows(1);
+  });
+  return { ok: true, message: 'Base de datos limpiada para producción.' };
+}
+
+// ============================================================================
+// DATOS AISLADOS POR TENANT (PARQUEADERO)
+// ============================================================================
+
+function hasConfiguredMaster() {
+  const usuarios = readTable('usuarios');
+  return usuarios.some(function (u) {
+    return u.rol === 'SUPER_ADMIN' && u.password_hash && u.password_salt;
+  });
+}
+
+function getScopedDatabase(sessionUser) {
+  const isMaster = sessionUser.rol === 'SUPER_ADMIN';
+  const targetPkId = String(sessionUser.parqueadero_id || '');
+  const data = {};
+
+  Object.keys(SCHEMAS).forEach(function (table) {
+    const rows = readTable(table);
+    if (isMaster) {
+      data[table] = table === 'usuarios' ? rows.map(sanitizeUser) : rows;
+      return;
+    }
+
+    if (table === 'backups_log') {
+      data[table] = [];
+      return;
+    }
+    if (table === 'parqueaderos') {
+      data[table] = rows.filter(function (r) {
+        return String(r.id) === targetPkId;
+      });
+      return;
+    }
+    if (table === 'pagos_parqueaderos') {
+      data[table] = rows.filter(function (r) {
+        return String(r.parqueadero_id) === targetPkId;
+      });
+      return;
+    }
+    if (table === 'usuarios') {
+      data[table] = rows
+        .filter(function (u) {
+          return u.rol !== 'SUPER_ADMIN' && String(u.parqueadero_id || '') === targetPkId;
+        })
+        .map(sanitizeUser);
+      return;
+    }
+
+    data[table] = rows.filter(function (r) {
+      return String(r.parqueadero_id || '') === targetPkId;
+    });
+  });
+
+  return data;
+}
+
+// ============================================================================
+// BACKUPS AUTOMÁTICOS EN GOOGLE DRIVE
+// ============================================================================
 
 function cleanupOldBackups(folder, retentionDays) {
   const limitMs = Math.max(1, retentionDays) * 24 * 60 * 60 * 1000;
@@ -165,7 +519,7 @@ function ejecutarBackupDiario(origenOrEvent) {
         exportedAt: now.toISOString(),
         origen: origen,
         spreadsheetId: ss.getId(),
-        data: snapshot,
+        data: snapshot
       },
       null,
       2
@@ -189,7 +543,7 @@ function ejecutarBackupDiario(origenOrEvent) {
       'Copia completa en Google Drive (carpeta ' +
       BACKUP_FOLDER_NAME +
       '). Antiguas depuradas: ' +
-      removedOld,
+      removedOld
   };
 
   upsertRow('backups_log', entry);
@@ -198,7 +552,7 @@ function ejecutarBackupDiario(origenOrEvent) {
   return {
     ok: true,
     entry: entry,
-    folderUrl: folder.getUrl(),
+    folderUrl: folder.getUrl()
   };
 }
 
@@ -231,7 +585,7 @@ function configurarBackupDiario(horaMadrugada, retencionDias) {
       retentionDays: retention,
       triggerInstalled: true,
       folderUrl: folder.getUrl(),
-      message: 'Backup diario programado automáticamente todos los días a las 0' + hour + ':00 AM (Colombia).',
+      message: 'Backup diario programado automáticamente todos los días a las 0' + hour + ':00 AM (Colombia).'
     };
   } catch (err) {
     return {
@@ -240,7 +594,7 @@ function configurarBackupDiario(horaMadrugada, retencionDias) {
       authUrl: SCRIPT_EDITOR_URL,
       error:
         'Para activar el disparador automático de madrugada necesitas autorizar una vez el script en Google Apps Script. Detalle: ' +
-        String(err),
+        String(err)
     };
   }
 }
@@ -294,25 +648,61 @@ function obtenerEstadoBackups() {
     triggerInstalled: triggerInstalled,
     lastBackupAt: lastBackupAt,
     folderUrl: folderUrl,
-    logs: logs,
+    logs: logs
   };
 }
 
+// ============================================================================
+// CONTROLADORES HTTP (doGet / doPost)
+// ============================================================================
+
 function doGet(e) {
+  const action = e && e.parameter && e.parameter.action;
+
+  if (!action) {
+    return jsonResponse({
+      ok: true,
+      service: 'PARKITY Secure API',
+      timestamp: new Date().toISOString()
+    });
+  }
+
   try {
-    const action = (e && e.parameter && e.parameter.action) || 'syncAll';
     if (action === 'ping') {
-      const info = inicializarBaseDeDatos();
-      return jsonResponse({ ok: true, spreadsheetId: info.spreadsheetId, timestamp: new Date().toISOString() });
+      inicializarBaseDeDatos();
+      return jsonResponse({
+        ok: true,
+        timestamp: new Date().toISOString()
+      });
     }
+
+    if (action === 'authStatus') {
+      inicializarBaseDeDatos();
+      return jsonResponse({
+        ok: true,
+        hasMaster: hasConfiguredMaster()
+      });
+    }
+
+    const token = e.parameter.token || '';
+    const auth = verifySessionToken(token);
+    if (!auth.ok) {
+      return jsonResponse({ ok: false, unauthorized: true, error: auth.error });
+    }
+
     if (action === 'syncAll') {
       inicializarBaseDeDatos();
-      const data = {};
-      Object.keys(SCHEMAS).forEach(function (sheetName) {
-        data[sheetName] = readTable(sheetName);
+      return jsonResponse({
+        ok: true,
+        user: sanitizeUser(auth.user),
+        data: getScopedDatabase(auth.user)
       });
-      return jsonResponse({ ok: true, data: data });
     }
+
+    if (auth.user.rol !== 'SUPER_ADMIN') {
+      return jsonResponse({ ok: false, error: 'Permisos insuficientes.' });
+    }
+
     if (action === 'backupStatus') {
       return jsonResponse(obtenerEstadoBackups());
     }
@@ -327,6 +717,7 @@ function doGet(e) {
     if (action === 'disableDailyBackup') {
       return jsonResponse(desactivarBackupDiario());
     }
+
     return jsonResponse({ ok: false, error: 'Acción GET no soportada: ' + action });
   } catch (err) {
     return jsonResponse({ ok: false, error: String(err) });
@@ -335,45 +726,264 @@ function doGet(e) {
 
 function doPost(e) {
   try {
-    const body = JSON.parse(e.postData.contents);
+    const body = JSON.parse(e.postData.contents || '{}');
     const action = body.action;
+
+    if (action === 'ping') {
+      inicializarBaseDeDatos();
+      return jsonResponse({ ok: true, timestamp: new Date().toISOString() });
+    }
+
+    if (action === 'authStatus') {
+      inicializarBaseDeDatos();
+      return jsonResponse({ ok: true, hasMaster: hasConfiguredMaster() });
+    }
+
+    if (action === 'setupMaster') {
+      inicializarBaseDeDatos();
+      if (hasConfiguredMaster()) {
+        return jsonResponse({
+          ok: false,
+          error: 'El administrador maestro ya está configurado. Inicia sesión con tu usuario y contraseña.'
+        });
+      }
+      const username = String(body.username || 'admin').trim().toLowerCase();
+      const password = String(body.password || '').trim();
+      const nombre = String(body.nombre || 'César Gutiérrez (Administrador Maestro)').trim();
+      if (username.length < 3) {
+        return jsonResponse({ ok: false, error: 'El usuario debe tener mínimo 3 caracteres.' });
+      }
+      if (password.length < 8) {
+        return jsonResponse({ ok: false, error: 'La contraseña debe tener mínimo 8 caracteres.' });
+      }
+
+      const salt = generateSalt();
+      const hash = hashPassword(password, salt);
+      const masterRecord = {
+        id: 'usr-master',
+        nombre: nombre,
+        rol: 'SUPER_ADMIN',
+        usuario: username,
+        password_hash: hash,
+        password_salt: salt,
+        activo: true,
+        creado_en: new Date().toISOString(),
+        parqueadero_id: ''
+      };
+      upsertRow('usuarios', masterRecord);
+      const token = createSessionToken(masterRecord);
+      return jsonResponse({
+        ok: true,
+        token: token,
+        user: sanitizeUser(masterRecord),
+        data: getScopedDatabase(masterRecord)
+      });
+    }
+
+    if (action === 'login') {
+      inicializarBaseDeDatos();
+      const username = String(body.username || '').trim().toLowerCase();
+      const password = String(body.password || '');
+      if (!username || !password) {
+        return jsonResponse({ ok: false, error: 'Ingresa tu usuario y contraseña.' });
+      }
+
+      const usuarios = readTable('usuarios');
+      const user = usuarios.find(function (u) {
+        const uName = String(u.usuario || u.usuario_admin || '').trim().toLowerCase();
+        return uName === username;
+      });
+
+      if (!user || !verifyPassword(password, user.password_hash, user.password_salt)) {
+        return jsonResponse({ ok: false, error: 'Usuario o contraseña incorrectos.' });
+      }
+
+      if (!isTruthy(user.activo)) {
+        return jsonResponse({
+          ok: false,
+          error: 'Tu cuenta está inactiva. Comunícate con el administrador.'
+        });
+      }
+
+      if (user.rol !== 'SUPER_ADMIN') {
+        const parqueaderos = readTable('parqueaderos');
+        const pk = parqueaderos.find(function (p) {
+          return String(p.id) === String(user.parqueadero_id || '');
+        });
+        if (pk && String(pk.estado).toUpperCase() === 'SUSPENDIDO') {
+          return jsonResponse({
+            ok: false,
+            error: 'Este parqueadero está suspendido. Comunícate con el administrador maestro.'
+          });
+        }
+      }
+
+      const token = createSessionToken(user);
+      return jsonResponse({
+        ok: true,
+        token: token,
+        user: sanitizeUser(user),
+        data: getScopedDatabase(user)
+      });
+    }
+
+    const auth = verifySessionToken(body.token);
+    if (!auth.ok) {
+      return jsonResponse({ ok: false, unauthorized: true, error: auth.error });
+    }
+    const sessionUser = auth.user;
+
+    if (action === 'syncAll') {
+      inicializarBaseDeDatos();
+      return jsonResponse({
+        ok: true,
+        user: sanitizeUser(sessionUser),
+        data: getScopedDatabase(sessionUser)
+      });
+    }
 
     if (action === 'upsert') {
       inicializarBaseDeDatos();
       const table = body.table;
-      const record = body.record;
+      const record = Object.assign({}, body.record || {});
       if (!SCHEMAS[table]) {
         return jsonResponse({ ok: false, error: 'Tabla inválida: ' + table });
       }
+
+      if (sessionUser.rol === 'OPERADOR') {
+        if (!OPERATOR_ALLOWED_TABLES[table]) {
+          return jsonResponse({ ok: false, error: 'No tienes permiso para modificar ' + table });
+        }
+        record.parqueadero_id = String(sessionUser.parqueadero_id || '');
+      } else if (sessionUser.rol === 'ADMIN') {
+        if (!ADMIN_ALLOWED_TABLES[table]) {
+          return jsonResponse({ ok: false, error: 'No tienes permiso para modificar ' + table });
+        }
+        record.parqueadero_id = String(sessionUser.parqueadero_id || '');
+      }
+
+      if (table === 'usuarios') {
+        const resUser = handleSecureUserUpsert(sessionUser, record, body.password);
+        return jsonResponse(resUser);
+      }
+
       if (record.foto_cascos_url && String(record.foto_cascos_url).indexOf('data:image') === 0) {
-        record.foto_cascos_url = saveBase64ToDrive(record.foto_cascos_url, 'casco_' + record.placa + '_' + record.id + '.jpg');
+        record.foto_cascos_url = saveBase64ToDrive(
+          record.foto_cascos_url,
+          'casco_' + (record.placa || 'veh') + '_' + (record.id || Date.now()) + '.jpg'
+        );
       }
       if (record.foto_recibo_url && String(record.foto_recibo_url).indexOf('data:image') === 0) {
-        record.foto_recibo_url = saveBase64ToDrive(record.foto_recibo_url, 'gasto_' + record.id + '.jpg');
+        record.foto_recibo_url = saveBase64ToDrive(
+          record.foto_recibo_url,
+          'gasto_' + (record.id || Date.now()) + '.jpg'
+        );
       }
+
       upsertRow(table, record);
       return jsonResponse({ ok: true, table: table, record: record });
     }
 
+    if (action === 'updateMasterCredentials') {
+      if (sessionUser.rol !== 'SUPER_ADMIN') {
+        return jsonResponse({ ok: false, error: 'Solo el administrador maestro puede realizar esta acción.' });
+      }
+      inicializarBaseDeDatos();
+      const newUsername = String(body.username || '').trim().toLowerCase();
+      const newPassword = String(body.password || '').trim();
+      if (newUsername.length < 3) {
+        return jsonResponse({ ok: false, error: 'El usuario debe tener mínimo 3 caracteres.' });
+      }
+      if (newPassword && newPassword.length < 8) {
+        return jsonResponse({ ok: false, error: 'La contraseña debe tener mínimo 8 caracteres.' });
+      }
+
+      const usuarios = readTable('usuarios');
+      const collision = usuarios.some(function (u) {
+        return (
+          String(u.id) !== String(sessionUser.id) &&
+          String(u.usuario || '').trim().toLowerCase() === newUsername
+        );
+      });
+      if (collision) {
+        return jsonResponse({ ok: false, error: 'Ese nombre de usuario ya está en uso.' });
+      }
+
+      const updated = Object.assign({}, sessionUser, { usuario: newUsername });
+      if (newPassword) {
+        const salt = generateSalt();
+        updated.password_salt = salt;
+        updated.password_hash = hashPassword(newPassword, salt);
+      }
+      upsertRow('usuarios', updated);
+      const newToken = createSessionToken(updated);
+      return jsonResponse({ ok: true, token: newToken, user: sanitizeUser(updated) });
+    }
+
     if (action === 'bulkSync') {
+      if (sessionUser.rol === 'OPERADOR') {
+        return jsonResponse({ ok: false, error: 'Permisos insuficientes para sincronización masiva.' });
+      }
       inicializarBaseDeDatos();
       const payload = body.data || {};
+      const existingUsers = readTable('usuarios');
+      const existingUserMap = {};
+      existingUsers.forEach(function (u) {
+        existingUserMap[String(u.id)] = u;
+      });
+
       Object.keys(SCHEMAS).forEach(function (table) {
-        if (Array.isArray(payload[table])) {
+        if (!Array.isArray(payload[table])) return;
+        if (sessionUser.rol === 'ADMIN' && !ADMIN_ALLOWED_TABLES[table]) return;
+
+        if (table === 'usuarios') {
+          payload[table].forEach(function (rec) {
+            if (sessionUser.rol === 'ADMIN' && rec.rol !== 'OPERADOR') return;
+            const prev = existingUserMap[String(rec.id)];
+            const merged = Object.assign({}, prev || {}, rec);
+            if (sessionUser.rol === 'ADMIN') {
+              merged.parqueadero_id = String(sessionUser.parqueadero_id || '');
+            }
+            if (rec.password && String(rec.password).trim().length >= 6) {
+              const salt = generateSalt();
+              merged.password_salt = salt;
+              merged.password_hash = hashPassword(String(rec.password).trim(), salt);
+            } else if (prev) {
+              merged.password_hash = prev.password_hash;
+              merged.password_salt = prev.password_salt;
+            }
+            delete merged.password;
+            delete merged.password_admin;
+            delete merged.pin;
+            upsertRow('usuarios', merged);
+          });
+          return;
+        }
+
+        if (sessionUser.rol === 'SUPER_ADMIN') {
           replaceTable(table, payload[table]);
+        } else {
+          const myPk = String(sessionUser.parqueadero_id || '');
+          payload[table].forEach(function (rec) {
+            const stamped = Object.assign({}, rec, { parqueadero_id: myPk });
+            upsertRow(table, stamped);
+          });
         }
       });
-      return jsonResponse({ ok: true, message: 'Sincronización masiva completada' });
+
+      return jsonResponse({ ok: true, message: 'Sincronización completada con seguridad.' });
+    }
+
+    if (sessionUser.rol !== 'SUPER_ADMIN') {
+      return jsonResponse({ ok: false, error: 'Permisos insuficientes.' });
     }
 
     if (action === 'runBackup') {
       return jsonResponse(ejecutarBackupDiario('MANUAL_CLOUD'));
     }
-
     if (action === 'setupDailyBackup') {
       return jsonResponse(configurarBackupDiario(body.hora, body.retencion));
     }
-
     if (action === 'disableDailyBackup') {
       return jsonResponse(desactivarBackupDiario());
     }
@@ -384,19 +994,100 @@ function doPost(e) {
   }
 }
 
+function handleSecureUserUpsert(sessionUser, record, rawPassword) {
+  const rol = String(record.rol || 'OPERADOR').toUpperCase();
+  if (sessionUser.rol === 'ADMIN' && rol !== 'OPERADOR') {
+    return { ok: false, error: 'Un administrador solo puede gestionar colaboradores (OPERADOR).' };
+  }
+
+  const username = String(record.usuario || record.usuario_admin || '').trim().toLowerCase();
+  if (username.length < 3) {
+    return { ok: false, error: 'El nombre de usuario debe tener mínimo 3 caracteres.' };
+  }
+
+  const usuarios = readTable('usuarios');
+  const existing = usuarios.find(function (u) {
+    return String(u.id) === String(record.id || '');
+  });
+
+  if (existing && sessionUser.rol === 'ADMIN') {
+    if (
+      existing.rol !== 'OPERADOR' ||
+      String(existing.parqueadero_id || '') !== String(sessionUser.parqueadero_id || '')
+    ) {
+      return { ok: false, error: 'No puedes modificar usuarios de otro parqueadero.' };
+    }
+  }
+
+  const duplicate = usuarios.find(function (u) {
+    return (
+      String(u.id) !== String(record.id || '') &&
+      String(u.usuario || u.usuario_admin || '').trim().toLowerCase() === username
+    );
+  });
+  if (duplicate) {
+    return { ok: false, error: 'El usuario "' + username + '" ya existe. Elige otro.' };
+  }
+
+  const plainPass = String(rawPassword || record.password || '').trim();
+  if (!existing && plainPass.length < 6) {
+    return { ok: false, error: 'La contraseña inicial debe tener mínimo 6 caracteres.' };
+  }
+  if (existing && plainPass && plainPass.length < 6) {
+    return { ok: false, error: 'La nueva contraseña debe tener mínimo 6 caracteres.' };
+  }
+
+  const toSave = Object.assign({}, existing || {}, record, {
+    rol: rol,
+    usuario: username,
+    parqueadero_id: rol === 'SUPER_ADMIN' ? '' : String(record.parqueadero_id || sessionUser.parqueadero_id || '')
+  });
+
+  if (plainPass) {
+    const salt = generateSalt();
+    toSave.password_salt = salt;
+    toSave.password_hash = hashPassword(plainPass, salt);
+  } else if (existing) {
+    toSave.password_hash = existing.password_hash;
+    toSave.password_salt = existing.password_salt;
+  }
+
+  delete toSave.password;
+  delete toSave.password_admin;
+  delete toSave.pin;
+
+  upsertRow('usuarios', toSave);
+  return { ok: true, table: 'usuarios', record: sanitizeUser(toSave) };
+}
+
+// ============================================================================
+// LECTURA / ESCRITURA DINÁMICA POR ENCABEZADOS
+// ============================================================================
+
 function readTable(sheetName) {
   const ss = getSpreadsheet();
   const sheet = ss.getSheetByName(sheetName);
   if (!sheet || sheet.getLastRow() < 2) return [];
-  const headers = SCHEMAS[sheetName];
-  const values = sheet.getRange(2, 1, sheet.getLastRow() - 1, headers.length).getValues();
-  return values.map(function (row) {
-    const obj = {};
-    headers.forEach(function (h, i) {
-      obj[h] = row[i] === '' ? null : row[i];
-    });
-    return obj;
+  const lastCol = sheet.getLastColumn();
+  if (lastCol === 0) return [];
+  const headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (h) {
+    return String(h || '').trim();
   });
+  const values = sheet.getRange(2, 1, sheet.getLastRow() - 1, lastCol).getValues();
+  return values
+    .filter(function (row) {
+      return row.some(function (cell) {
+        return cell !== '' && cell !== null && cell !== undefined;
+      });
+    })
+    .map(function (row) {
+      const obj = {};
+      headers.forEach(function (h, i) {
+        if (!h) return;
+        obj[h] = row[i] === '' ? null : row[i];
+      });
+      return obj;
+    });
 }
 
 function cellValue(val) {
@@ -407,17 +1098,21 @@ function cellValue(val) {
 
 function upsertRow(sheetName, record) {
   const ss = getSpreadsheet();
-  const sheet = ss.getSheetByName(sheetName);
-  const headers = SCHEMAS[sheetName];
-  const pkField = headers[0];
+  let sheet = ss.getSheetByName(sheetName);
+  if (!sheet) {
+    sheet = ss.insertSheet(sheetName);
+  }
+  const headers = ensureSheetHeaders(sheet, SCHEMAS[sheetName]);
+  const pkField = SCHEMAS[sheetName][0];
+  const pkColIdx = headers.indexOf(pkField);
   const pkValue = record[pkField];
   const rowData = headers.map(function (h) {
     return cellValue(record[h]);
   });
 
   const lastRow = sheet.getLastRow();
-  if (lastRow >= 2 && pkValue !== undefined && pkValue !== null && pkValue !== '') {
-    const ids = sheet.getRange(2, 1, lastRow - 1, 1).getValues();
+  if (lastRow >= 2 && pkColIdx >= 0 && pkValue !== undefined && pkValue !== null && pkValue !== '') {
+    const ids = sheet.getRange(2, pkColIdx + 1, lastRow - 1, 1).getValues();
     for (let i = 0; i < ids.length; i++) {
       if (String(ids[i][0]) === String(pkValue)) {
         sheet.getRange(i + 2, 1, 1, headers.length).setValues([rowData]);
@@ -430,7 +1125,10 @@ function upsertRow(sheetName, record) {
 
 function replaceTable(sheetName, records) {
   const ss = getSpreadsheet();
-  const sheet = ss.getSheetByName(sheetName);
+  let sheet = ss.getSheetByName(sheetName);
+  if (!sheet) {
+    sheet = ss.insertSheet(sheetName);
+  }
   const headers = SCHEMAS[sheetName];
   sheet.clearContents();
   sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
@@ -448,7 +1146,8 @@ function replaceTable(sheetName, records) {
 
 function saveBase64ToDrive(dataUrl, fileName) {
   const parts = dataUrl.split(',');
-  const mime = parts[0].match(/:(.*?);/)[1];
+  const mimeMatch = parts[0].match(/:(.*?);/);
+  const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';
   const bytes = Utilities.base64Decode(parts[1]);
   const blob = Utilities.newBlob(bytes, mime, fileName);
 

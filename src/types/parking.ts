@@ -19,6 +19,8 @@ export const TARIFA_MENSUALIDAD_COP = 50000;
 export const VIGENCIA_MENSUALIDAD_DIAS = 30;
 export const DEFAULT_PARQUEADERO_ID = 'pk-1';
 export const SPREADSHEET_ID_DEFAULT = '1DZZFVlA_nCvy_d5xpBwR8I4BkcmiwwrVz6AmgjgYfxY';
+export const GAS_WEB_APP_URL_DEFAULT =
+  'https://script.google.com/macros/s/AKfycbx1rPTgYpw91uthGF156xRkYLLWiw0oO_XerRamzbt6ApPRxBEN-hkCgNOe4MTEus7x8Q/exec';
 
 export interface Parqueadero {
   id: string;
@@ -106,9 +108,9 @@ export interface Usuario {
   parqueadero_id?: string;
   nombre: string;
   rol: UserRole;
-  pin?: string; // 4 dígitos para operadores
-  usuario_admin?: string;
-  password_admin?: string;
+  usuario?: string; // Nombre de usuario único para iniciar sesión (todos los roles)
+  usuario_admin?: string; // Alias heredado (compatibilidad)
+  sede_default_id?: string; // Sede asignada por defecto al colaborador
   activo: boolean;
   creado_en: string;
   cedula?: string;

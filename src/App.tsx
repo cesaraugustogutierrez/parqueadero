@@ -1,15 +1,19 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { AdminDashboard } from './components/AdminDashboard';
-import { LoginScreen } from './components/LoginScreen';
+import { LandingPage } from './components/LandingPage';
+import { LoginScreen, type LoginResult } from './components/LoginScreen';
 import { MasterDashboard } from './components/MasterDashboard';
 import { OperatorDashboard } from './components/OperatorDashboard';
 import { sortNiveles, useParkingStore } from './store/useParkingStore';
 import {
   DEFAULT_PARQUEADERO_ID,
+  type Sede,
   type ShiftType,
   type Usuario,
 } from './types/parking';
 import { filterDatabaseByParqueadero, resolveParqueaderoId } from './utils/tenant';
+
+const SESSION_STORAGE_KEY = 'parkity_session_v2';
 
 interface ActiveSession {
   role: 'OPERADOR' | 'ADMIN' | 'SUPER_ADMIN';
@@ -19,10 +23,34 @@ interface ActiveSession {
   turnoId?: string;
 }
 
+interface PendingOperatorState {
+  user: Usuario;
+  sedes: Sede[];
+  parqueaderoNombre?: string;
+}
+
+function loadSavedSession(): ActiveSession | null {
+  try {
+    const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ActiveSession;
+    if (parsed && parsed.role && parsed.usuarioId) return parsed;
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 export function App() {
   const {
     db,
+    authToken,
     syncStatus,
+    checkAuthStatus,
+    setupMaster,
+    loginWithGas,
+    syncFromGas,
+    logoutAuth,
     openShift,
     registerEntry,
     registerExit,
@@ -56,11 +84,27 @@ export function App() {
     deleteMensualidad,
     updateGasConfig,
     bulkSyncToGas,
-    resetSeedData,
   } = useParkingStore();
 
-  const [session, setSession] = useState<ActiveSession | null>(null);
+  const [session, setSession] = useState<ActiveSession | null>(() => {
+    const saved = loadSavedSession();
+    return saved && localStorage.getItem('parkity_auth_token_v2') ? saved : null;
+  });
+  const [showLoginView, setShowLoginView] = useState<boolean>(false);
+  const [pendingOperator, setPendingOperator] = useState<PendingOperatorState | null>(null);
   const [impersonatedParqueaderoId, setImpersonatedParqueaderoId] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      if (session) {
+        localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
+      } else {
+        localStorage.removeItem(SESSION_STORAGE_KEY);
+      }
+    } catch {
+      // ignore
+    }
+  }, [session]);
 
   const currentUser = useMemo(
     () => db.usuarios.find((u) => u.id === session?.usuarioId) || null,
@@ -95,10 +139,55 @@ export function App() {
     [scopedDb.turnos, session?.turnoId]
   );
 
-  const handleOperatorLogin = (usuario: Usuario, sedeId: string, shiftType: ShiftType) => {
+  const handleUnifiedLogin = async (username: string, password: string): Promise<LoginResult> => {
+    const res = await loginWithGas(username, password);
+    if (!res.ok || !res.user) return res;
+
+    setImpersonatedParqueaderoId(null);
+    if (res.user.rol === 'SUPER_ADMIN') {
+      setPendingOperator(null);
+      setSession({
+        role: 'SUPER_ADMIN',
+        usuarioId: res.user.id,
+      });
+    } else if (res.user.rol === 'ADMIN') {
+      setPendingOperator(null);
+      setSession({
+        role: 'ADMIN',
+        usuarioId: res.user.id,
+        parqueaderoId: resolveParqueaderoId(res.user.parqueadero_id),
+      });
+    } else {
+      setPendingOperator({
+        user: res.user,
+        sedes: res.sedes || [],
+        parqueaderoNombre: res.parqueaderoNombre,
+      });
+    }
+    return res;
+  };
+
+  const handleSetupMaster = async (
+    username: string,
+    password: string,
+    nombre: string
+  ): Promise<LoginResult> => {
+    const res = await setupMaster(username, password, nombre);
+    if (!res.ok || !res.user) return res;
+    setImpersonatedParqueaderoId(null);
+    setPendingOperator(null);
+    setSession({
+      role: 'SUPER_ADMIN',
+      usuarioId: res.user.id,
+    });
+    return res;
+  };
+
+  const handleOperatorStartShift = (usuario: Usuario, sedeId: string, shiftType: ShiftType) => {
     const sedeObj = db.sedes.find((s) => s.id === sedeId);
     const pkId = resolveParqueaderoId(usuario.parqueadero_id || sedeObj?.parqueadero_id);
     const turno = openShift(usuario.id, sedeId, shiftType);
+    setPendingOperator(null);
     setImpersonatedParqueaderoId(null);
     setSession({
       role: 'OPERADOR',
@@ -109,38 +198,44 @@ export function App() {
     });
   };
 
-  const handleAdminLogin = (usuario: Usuario) => {
-    const pkId = resolveParqueaderoId(usuario.parqueadero_id);
-    setImpersonatedParqueaderoId(null);
-    setSession({
-      role: 'ADMIN',
-      usuarioId: usuario.id,
-      parqueaderoId: pkId,
-    });
-  };
-
-  const handleMasterLogin = (usuario: Usuario) => {
-    setImpersonatedParqueaderoId(null);
-    setSession({
-      role: 'SUPER_ADMIN',
-      usuarioId: usuario.id,
-    });
-  };
-
   const handleLogout = () => {
     setImpersonatedParqueaderoId(null);
+    setPendingOperator(null);
     setSession(null);
+    setShowLoginView(false);
+    logoutAuth();
   };
 
-  if (!session || !currentUser) {
+  // Paso de apertura de turno para operador ya autenticado
+  if (pendingOperator) {
     return (
       <LoginScreen
-        parqueaderos={db.parqueaderos}
-        usuarios={db.usuarios}
-        sedes={db.sedes}
-        onOperatorLogin={handleOperatorLogin}
-        onAdminLogin={handleAdminLogin}
-        onMasterLogin={handleMasterLogin}
+        onLogin={handleUnifiedLogin}
+        onCheckAuthStatus={checkAuthStatus}
+        onSetupMaster={handleSetupMaster}
+        onOperatorStartShift={handleOperatorStartShift}
+        onCancelOperatorShift={handleLogout}
+        onBackToLanding={() => {
+          handleLogout();
+        }}
+        pendingOperator={pendingOperator}
+      />
+    );
+  }
+
+  // Sin sesión activa -> Landing Page o Pantalla de Login
+  if (!session || !currentUser || !authToken) {
+    if (!showLoginView) {
+      return <LandingPage onGoToLogin={() => setShowLoginView(true)} />;
+    }
+    return (
+      <LoginScreen
+        onLogin={handleUnifiedLogin}
+        onCheckAuthStatus={checkAuthStatus}
+        onSetupMaster={handleSetupMaster}
+        onOperatorStartShift={handleOperatorStartShift}
+        onCancelOperatorShift={handleLogout}
+        onBackToLanding={() => setShowLoginView(false)}
       />
     );
   }
@@ -204,7 +299,7 @@ export function App() {
         onDeleteMensualidad={deleteMensualidad}
         onUpdateGasConfig={updateGasConfig}
         onBulkSyncToGas={bulkSyncToGas}
-        onResetSeed={resetSeedData}
+        onSyncFromGas={syncFromGas}
         onLogout={handleLogout}
       />
     );
@@ -213,12 +308,17 @@ export function App() {
   if (!currentTurno || !currentSede) {
     return (
       <LoginScreen
-        parqueaderos={db.parqueaderos}
-        usuarios={db.usuarios}
-        sedes={db.sedes}
-        onOperatorLogin={handleOperatorLogin}
-        onAdminLogin={handleAdminLogin}
-        onMasterLogin={handleMasterLogin}
+        onLogin={handleUnifiedLogin}
+        onCheckAuthStatus={checkAuthStatus}
+        onSetupMaster={handleSetupMaster}
+        onOperatorStartShift={handleOperatorStartShift}
+        onCancelOperatorShift={handleLogout}
+        onBackToLanding={handleLogout}
+        pendingOperator={{
+          user: currentUser,
+          sedes: scopedDb.sedes,
+          parqueaderoNombre: activeParqueadero?.nombre,
+        }}
       />
     );
   }

@@ -39,14 +39,16 @@ import {
 import { createDefaultScheduleConfig, normalizeRestrictions } from '../utils/scheduler';
 import { computeNextDueDate, resolveParqueaderoId, toYmd } from '../utils/tenant';
 
-const STORAGE_KEY = 'parkity_db_v1';
-const LEGACY_STORAGE_KEY = 'motopark_pro_db_v1';
+const STORAGE_KEY = 'parkity_db_v2';
+const TOKEN_STORAGE_KEY = 'parkity_auth_token_v2';
 const OLD_SCRIPT_ID_AS_SHEET = '1GJjE_d8HEdC614dHzpgW8wmAUTseoSl-9PYO-bqFm5uv9PC43-Xa3UYD';
 
 export interface UpsertEmployeeInput {
   id?: string;
   nombre: string;
-  pin: string;
+  usuario: string;
+  password?: string;
+  sede_default_id?: string;
   activo: boolean;
   cedula?: string;
   telefono?: string;
@@ -62,9 +64,359 @@ export interface UpsertEmployeeInput {
   restricciones_horario?: ColaboradorRestricciones;
 }
 
+function parseBool(v: unknown, fallback = false): boolean {
+  if (typeof v === 'boolean') return v;
+  if (v === 'true' || v === 'TRUE' || v === 1 || v === '1') return true;
+  if (v === 'false' || v === 'FALSE' || v === 0 || v === '0') return false;
+  return fallback;
+}
+
+function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  if (raw && typeof raw === 'object') return raw as T;
+  if (typeof raw !== 'string' || !raw.trim()) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+async function gasApiPost<T = Record<string, unknown>>(
+  webAppUrl: string,
+  payload: Record<string, unknown>
+): Promise<T> {
+  const res = await fetch(webAppUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify(payload),
+  });
+  return (await res.json()) as T;
+}
+
+function hydrateFromGasData(
+  rawData: Record<string, unknown[]>,
+  prevConfig: GasConfig,
+  prevBackupConfig: BackupConfig
+): ParkingDatabase {
+  const seed = createSeedDatabase();
+
+  const parqueaderos: Parqueadero[] = Array.isArray(rawData.parqueaderos)
+    ? rawData.parqueaderos.map((raw) => {
+        const r = raw as Record<string, unknown>;
+        return {
+          id: String(r.id || ''),
+          codigo: String(r.codigo || ''),
+          nombre: String(r.nombre || ''),
+          ciudad: String(r.ciudad || ''),
+          nit_rut: String(r.nit_rut || ''),
+          nombre_contacto: String(r.nombre_contacto || ''),
+          telefono_contacto: String(r.telefono_contacto || ''),
+          email_contacto: String(r.email_contacto || ''),
+          estado: (String(r.estado || 'ACTIVO') as ParqueaderoEstado) || 'ACTIVO',
+          plan_nombre: String(r.plan_nombre || 'Estándar'),
+          valor_mensual: Number(r.valor_mensual) || 0,
+          dia_pago: Number(r.dia_pago) || 5,
+          fecha_proximo_pago: String(r.fecha_proximo_pago || ''),
+          ultimo_pago_fecha: r.ultimo_pago_fecha ? String(r.ultimo_pago_fecha) : null,
+          notas: String(r.notas || ''),
+          creado_en: String(r.creado_en || new Date().toISOString()),
+        };
+      })
+    : [];
+
+  const pagos_parqueaderos: PagoParqueadero[] = Array.isArray(rawData.pagos_parqueaderos)
+    ? rawData.pagos_parqueaderos.map((raw) => {
+        const r = raw as Record<string, unknown>;
+        return {
+          id: String(r.id || ''),
+          parqueadero_id: String(r.parqueadero_id || ''),
+          valor: Number(r.valor) || 0,
+          metodo_pago: String(r.metodo_pago || 'TRANSFERENCIA') as PaymentMethod,
+          periodo: String(r.periodo || ''),
+          fecha_pago: String(r.fecha_pago || ''),
+          referencia: String(r.referencia || ''),
+          observacion: String(r.observacion || ''),
+        };
+      })
+    : [];
+
+  const sedes: Sede[] = Array.isArray(rawData.sedes)
+    ? rawData.sedes.map((raw) => {
+        const r = raw as Record<string, unknown>;
+        return {
+          id: String(r.id || ''),
+          parqueadero_id: r.parqueadero_id ? String(r.parqueadero_id) : undefined,
+          nombre: String(r.nombre || ''),
+          direccion: String(r.direccion || ''),
+          telefono: String(r.telefono || ''),
+          activa: parseBool(r.activa, true),
+        };
+      })
+    : [];
+
+  const pisos: Piso[] = Array.isArray(rawData.pisos)
+    ? rawData.pisos.map((raw) => {
+        const r = raw as Record<string, unknown>;
+        return {
+          id: String(r.id || ''),
+          parqueadero_id: r.parqueadero_id ? String(r.parqueadero_id) : undefined,
+          sede_id: String(r.sede_id || ''),
+          tipo: (r.tipo === 'SOTANO' ? 'SOTANO' : 'PISO') as TipoNivel,
+          codigo: String(r.codigo || 'P1'),
+          numero: Number(r.numero) || 1,
+          nombre: String(r.nombre || 'Piso 1'),
+          capacidad: Number(r.capacidad) || 50,
+        };
+      })
+    : [];
+
+  const usuarios: Usuario[] = Array.isArray(rawData.usuarios)
+    ? rawData.usuarios.map((raw) => {
+        const r = raw as Record<string, unknown>;
+        const rest = safeJsonParse<ColaboradorRestricciones | undefined>(
+          r.restricciones_json,
+          undefined
+        );
+        const username = String(r.usuario || r.usuario_admin || '').trim();
+        return {
+          id: String(r.id || ''),
+          parqueadero_id: r.parqueadero_id ? String(r.parqueadero_id) : undefined,
+          nombre: String(r.nombre || ''),
+          rol: String(r.rol || 'OPERADOR') as Usuario['rol'],
+          usuario: username,
+          usuario_admin: username,
+          sede_default_id: r.sede_default_id
+            ? String(r.sede_default_id)
+            : rest?.sede_principal_id || undefined,
+          activo: parseBool(r.activo, true),
+          creado_en: String(r.creado_en || new Date().toISOString()),
+          cedula: r.cedula ? String(r.cedula) : '',
+          telefono: r.telefono ? String(r.telefono) : '',
+          direccion: r.direccion ? String(r.direccion) : '',
+          tipo_sangre: (r.tipo_sangre ? String(r.tipo_sangre) : '') as TipoSangre | '',
+          contacto_emergencia_nombre: r.contacto_emergencia_nombre
+            ? String(r.contacto_emergencia_nombre)
+            : '',
+          contacto_emergencia_parentesco: r.contacto_emergencia_parentesco
+            ? String(r.contacto_emergencia_parentesco)
+            : '',
+          contacto_emergencia_telefono: r.contacto_emergencia_telefono
+            ? String(r.contacto_emergencia_telefono)
+            : '',
+          eps: r.eps ? String(r.eps) : '',
+          fecha_ingreso: r.fecha_ingreso ? String(r.fecha_ingreso) : '',
+          cargo: r.cargo ? String(r.cargo) : '',
+          observaciones: r.observaciones ? String(r.observaciones) : '',
+          restricciones_horario: rest,
+        };
+      })
+    : [];
+
+  const turnos: Turno[] = Array.isArray(rawData.turnos)
+    ? rawData.turnos.map((raw) => {
+        const r = raw as Record<string, unknown>;
+        return {
+          id: String(r.id || ''),
+          parqueadero_id: r.parqueadero_id ? String(r.parqueadero_id) : undefined,
+          usuario_id: String(r.usuario_id || ''),
+          sede_id: String(r.sede_id || ''),
+          tipo_turno: String(r.tipo_turno || 'MAÑANA') as ShiftType,
+          dia_semana: Number(r.dia_semana) || 0,
+          fecha_inicio: String(r.fecha_inicio || ''),
+          fecha_cierre: r.fecha_cierre ? String(r.fecha_cierre) : null,
+          estado: r.estado === 'CERRADO' ? 'CERRADO' : 'ABIERTO',
+          total_ingresos_motos: Number(r.total_ingresos_motos) || 0,
+          total_salidas_motos: Number(r.total_salidas_motos) || 0,
+          total_efectivo: Number(r.total_efectivo) || 0,
+          total_transferencia: Number(r.total_transferencia) || 0,
+          total_gastos: Number(r.total_gastos) || 0,
+          efectivo_neto_entregar: Number(r.efectivo_neto_entregar) || 0,
+          observaciones_cierre: String(r.observaciones_cierre || ''),
+        };
+      })
+    : [];
+
+  const tickets: Ticket[] = Array.isArray(rawData.tickets)
+    ? rawData.tickets.map((raw) => {
+        const r = raw as Record<string, unknown>;
+        const cascosNum = Number(r.cantidad_cascos) || 0;
+        return {
+          id: String(r.id || ''),
+          parqueadero_id: r.parqueadero_id ? String(r.parqueadero_id) : undefined,
+          consecutivo: String(r.consecutivo || ''),
+          sede_id: String(r.sede_id || ''),
+          piso_id: String(r.piso_id || ''),
+          tipo_vehiculo: r.tipo_vehiculo ? String(r.tipo_vehiculo) : 'MOTO',
+          placa: String(r.placa || ''),
+          fecha_entrada: String(r.fecha_entrada || ''),
+          fecha_salida: r.fecha_salida ? String(r.fecha_salida) : null,
+          turno_entrada_id: String(r.turno_entrada_id || ''),
+          usuario_entrada_id: String(r.usuario_entrada_id || ''),
+          turno_salida_id: r.turno_salida_id ? String(r.turno_salida_id) : null,
+          usuario_salida_id: r.usuario_salida_id ? String(r.usuario_salida_id) : null,
+          cantidad_cascos: (cascosNum === 2 ? 2 : cascosNum === 1 ? 1 : 0) as 0 | 1 | 2,
+          foto_cascos_url: r.foto_cascos_url ? String(r.foto_cascos_url) : null,
+          cascos_entregados: parseBool(r.cascos_entregados, false),
+          es_mensualidad: parseBool(r.es_mensualidad, false),
+          dias_cobrados: Number(r.dias_cobrados) || 0,
+          valor_cobrado: Number(r.valor_cobrado) || 0,
+          metodo_pago: (r.metodo_pago ? String(r.metodo_pago) : null) as Ticket['metodo_pago'],
+          estado: String(r.estado || 'ACTIVO') as Ticket['estado'],
+        };
+      })
+    : [];
+
+  const mensualidades: Mensualidad[] = Array.isArray(rawData.mensualidades)
+    ? rawData.mensualidades.map((raw) => {
+        const r = raw as Record<string, unknown>;
+        return {
+          id: String(r.id || ''),
+          parqueadero_id: r.parqueadero_id ? String(r.parqueadero_id) : undefined,
+          placa: String(r.placa || ''),
+          tipo_vehiculo: r.tipo_vehiculo ? String(r.tipo_vehiculo) : 'MOTO',
+          nombre_cliente: String(r.nombre_cliente || ''),
+          telefono_cliente: String(r.telefono_cliente || ''),
+          sede_id: String(r.sede_id || ''),
+          fecha_inicio: String(r.fecha_inicio || ''),
+          fecha_vencimiento: String(r.fecha_vencimiento || ''),
+          valor_pagado: Number(r.valor_pagado) || 0,
+          metodo_pago: String(r.metodo_pago || 'EFECTIVO') as PaymentMethod,
+        };
+      })
+    : [];
+
+  const pagos_mensualidad: PagoMensualidad[] = Array.isArray(rawData.pagos_mensualidad)
+    ? rawData.pagos_mensualidad.map((raw) => {
+        const r = raw as Record<string, unknown>;
+        return {
+          id: String(r.id || ''),
+          parqueadero_id: r.parqueadero_id ? String(r.parqueadero_id) : undefined,
+          mensualidad_id: String(r.mensualidad_id || ''),
+          placa: String(r.placa || ''),
+          valor: Number(r.valor) || 0,
+          metodo_pago: String(r.metodo_pago || 'EFECTIVO') as PaymentMethod,
+          turno_id: String(r.turno_id || ''),
+          sede_id: String(r.sede_id || ''),
+          usuario_id: String(r.usuario_id || ''),
+          fecha: String(r.fecha || ''),
+        };
+      })
+    : [];
+
+  const gastos: Gasto[] = Array.isArray(rawData.gastos)
+    ? rawData.gastos.map((raw) => {
+        const r = raw as Record<string, unknown>;
+        return {
+          id: String(r.id || ''),
+          parqueadero_id: r.parqueadero_id ? String(r.parqueadero_id) : undefined,
+          turno_id: String(r.turno_id || ''),
+          sede_id: String(r.sede_id || ''),
+          usuario_id: String(r.usuario_id || ''),
+          concepto: String(r.concepto || ''),
+          valor: Number(r.valor) || 0,
+          observacion: String(r.observacion || ''),
+          foto_recibo_url: String(r.foto_recibo_url || ''),
+          fecha: String(r.fecha || ''),
+        };
+      })
+    : [];
+
+  const horarios_config: ConfiguracionHorarioSede[] = [];
+  if (Array.isArray(rawData.horarios_config)) {
+    rawData.horarios_config.forEach((raw) => {
+      const r = raw as Record<string, unknown>;
+      const parsed = safeJsonParse<ConfiguracionHorarioSede | null>(r.config_json, null);
+      if (parsed) {
+        horarios_config.push({
+          ...parsed,
+          parqueadero_id: r.parqueadero_id ? String(r.parqueadero_id) : parsed.parqueadero_id,
+        });
+      }
+    });
+  }
+
+  const programaciones_mensuales: ProgramacionMensual[] = [];
+  if (Array.isArray(rawData.programacion_mensual)) {
+    rawData.programacion_mensual.forEach((raw) => {
+      const r = raw as Record<string, unknown>;
+      const parsed = safeJsonParse<ProgramacionMensual | null>(r.programacion_json, null);
+      if (parsed) programaciones_mensuales.push(parsed);
+    });
+  }
+
+  const tarifas_vehiculos: VehicleTariffConfig[] = [];
+  if (Array.isArray(rawData.tarifas_vehiculos)) {
+    rawData.tarifas_vehiculos.forEach((raw) => {
+      const r = raw as Record<string, unknown>;
+      const parsed = safeJsonParse<VehicleTariffConfig | null>(r.config_json, null);
+      if (parsed) {
+        tarifas_vehiculos.push({
+          ...parsed,
+          id: String(r.tipo_id || parsed.id || 'MOTO'),
+          parqueadero_id: r.parqueadero_id ? String(r.parqueadero_id) : parsed.parqueadero_id,
+        });
+      }
+    });
+  }
+
+  const backups_log: BackupLogEntry[] = Array.isArray(rawData.backups_log)
+    ? (rawData.backups_log as BackupLogEntry[])
+    : [];
+
+  const consecutivos: Record<string, number> = {};
+  tickets.forEach((t) => {
+    const match = /(\d+)$/.exec(t.consecutivo || '');
+    const num = match ? Number(match[1]) : 1000;
+    if (!consecutivos[t.sede_id] || num > consecutivos[t.sede_id]) {
+      consecutivos[t.sede_id] = num;
+    }
+  });
+
+  return normalizeDatabase(
+    {
+      parqueaderos,
+      pagos_parqueaderos,
+      backup_config: prevBackupConfig,
+      backups_log,
+      sedes,
+      pisos,
+      usuarios,
+      turnos,
+      tickets,
+      mensualidades,
+      pagos_mensualidad,
+      gastos,
+      consecutivos,
+      gasConfig: { ...prevConfig, lastSyncAt: new Date().toISOString() },
+      horarios_config,
+      programaciones_mensuales,
+      tarifas_vehiculos,
+    },
+    seed
+  );
+}
+
 function serializeUsuarioForGas(u: Usuario) {
+  const username = (u.usuario || u.usuario_admin || '').trim().toLowerCase();
   return {
-    ...u,
+    id: u.id,
+    nombre: u.nombre,
+    rol: u.rol,
+    usuario: username,
+    activo: u.activo,
+    creado_en: u.creado_en,
+    sede_default_id: u.sede_default_id || u.restricciones_horario?.sede_principal_id || '',
+    cedula: u.cedula || '',
+    telefono: u.telefono || '',
+    direccion: u.direccion || '',
+    tipo_sangre: u.tipo_sangre || '',
+    contacto_emergencia_nombre: u.contacto_emergencia_nombre || '',
+    contacto_emergencia_parentesco: u.contacto_emergencia_parentesco || '',
+    contacto_emergencia_telefono: u.contacto_emergencia_telefono || '',
+    eps: u.eps || '',
+    fecha_ingreso: u.fecha_ingreso || '',
+    cargo: u.cargo || '',
+    observaciones: u.observaciones || '',
     parqueadero_id: u.rol === 'SUPER_ADMIN' ? '' : resolveParqueaderoId(u.parqueadero_id),
     restricciones_json: u.restricciones_horario ? JSON.stringify(u.restricciones_horario) : '',
   };
@@ -336,24 +688,28 @@ function normalizeDatabase(parsed: Partial<ParkingDatabase>, seed: ParkingDataba
 function loadDatabase(): ParkingDatabase {
   const seed = createSeedDatabase();
   try {
-    const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem(LEGACY_STORAGE_KEY);
+    const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<ParkingDatabase>;
       if (parsed && Array.isArray(parsed.sedes) && Array.isArray(parsed.usuarios)) {
-        const normalized = normalizeDatabase(parsed, seed);
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
-        return normalized;
+        return normalizeDatabase(parsed, seed);
       }
     }
   } catch {
     // fallback to seed
   }
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(seed));
   return seed;
 }
 
 export function useParkingStore() {
   const [db, setDb] = useState<ParkingDatabase>(() => loadDatabase());
+  const [authToken, setAuthToken] = useState<string>(() => {
+    try {
+      return localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
   const [syncStatus, setSyncStatus] = useState<'IDLE' | 'SYNCING' | 'OK' | 'ERROR'>('IDLE');
 
   useEffect(() => {
@@ -364,24 +720,198 @@ export function useParkingStore() {
     }
   }, [db]);
 
+  const persistToken = useCallback((token: string) => {
+    setAuthToken(token);
+    try {
+      if (token) localStorage.setItem(TOKEN_STORAGE_KEY, token);
+      else localStorage.removeItem(TOKEN_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const pushToGas = useCallback(
-    async (table: string, record: unknown, config: GasConfig) => {
-      if (!config.autoSync || !config.webAppUrl) return;
+    async (
+      table: string,
+      record: unknown,
+      config: GasConfig,
+      extra?: { password?: string }
+    ): Promise<{ ok: boolean; error?: string }> => {
+      if (!config.autoSync || !config.webAppUrl) return { ok: true };
+      const tokenNow = authToken || localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+      if (!tokenNow) return { ok: false, error: 'Sin sesión activa.' };
       try {
         setSyncStatus('SYNCING');
-        await fetch(config.webAppUrl, {
-          method: 'POST',
-          mode: 'no-cors',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'upsert', table, record }),
+        const json = await gasApiPost<{ ok?: boolean; error?: string }>(config.webAppUrl, {
+          action: 'upsert',
+          token: tokenNow,
+          table,
+          record,
+          ...(extra?.password ? { password: extra.password } : {}),
         });
+        if (!json.ok) {
+          setSyncStatus('ERROR');
+          return { ok: false, error: json.error || 'Error guardando en la nube.' };
+        }
         setSyncStatus('OK');
+        return { ok: true };
       } catch {
         setSyncStatus('ERROR');
+        return { ok: false, error: 'Sin conexión. Guardado localmente.' };
       }
     },
-    []
+    [authToken]
   );
+
+  const checkAuthStatus = useCallback(async (): Promise<{
+    ok: boolean;
+    hasMaster?: boolean;
+    error?: string;
+  }> => {
+    if (!db.gasConfig.webAppUrl) {
+      return { ok: false, error: 'No hay URL de Apps Script configurada.' };
+    }
+    try {
+      const res = await fetch(`${db.gasConfig.webAppUrl}?action=authStatus`);
+      const json = (await res.json()) as { ok?: boolean; hasMaster?: boolean; error?: string };
+      return { ok: Boolean(json.ok), hasMaster: Boolean(json.hasMaster), error: json.error };
+    } catch {
+      return { ok: false, error: 'No se pudo conectar con el servidor de autenticación.' };
+    }
+  }, [db.gasConfig.webAppUrl]);
+
+  const setupMaster = useCallback(
+    async (
+      username: string,
+      password: string,
+      nombre: string
+    ): Promise<{ ok: boolean; error?: string; user?: Usuario }> => {
+      try {
+        const json = await gasApiPost<{
+          ok?: boolean;
+          error?: string;
+          token?: string;
+          user?: Usuario;
+          data?: Record<string, unknown[]>;
+        }>(db.gasConfig.webAppUrl, {
+          action: 'setupMaster',
+          username,
+          password,
+          nombre,
+        });
+        if (!json.ok || !json.token || !json.user) {
+          return { ok: false, error: json.error || 'No se pudo inicializar el administrador.' };
+        }
+        persistToken(json.token);
+        if (json.data) {
+          const hydrated = hydrateFromGasData(json.data, db.gasConfig, db.backup_config);
+          setDb(hydrated);
+        }
+        return { ok: true, user: json.user };
+      } catch {
+        return { ok: false, error: 'Error de conexión con el servidor seguro.' };
+      }
+    },
+    [db.gasConfig, db.backup_config, persistToken]
+  );
+
+  const loginWithGas = useCallback(
+    async (
+      username: string,
+      password: string
+    ): Promise<{
+      ok: boolean;
+      error?: string;
+      user?: Usuario;
+      sedes?: Sede[];
+      parqueaderoNombre?: string;
+    }> => {
+      try {
+        const json = await gasApiPost<{
+          ok?: boolean;
+          error?: string;
+          token?: string;
+          user?: Usuario;
+          data?: Record<string, unknown[]>;
+        }>(db.gasConfig.webAppUrl, {
+          action: 'login',
+          username,
+          password,
+        });
+        if (!json.ok || !json.token || !json.user) {
+          return { ok: false, error: json.error || 'Usuario o contraseña incorrectos.' };
+        }
+        persistToken(json.token);
+        let hydrated = db;
+        if (json.data) {
+          hydrated = hydrateFromGasData(json.data, db.gasConfig, db.backup_config);
+          setDb(hydrated);
+        }
+        const pk = hydrated.parqueaderos.find(
+          (p) => p.id === resolveParqueaderoId(json.user?.parqueadero_id)
+        );
+        const tenantSedes = hydrated.sedes.filter(
+          (s) =>
+            resolveParqueaderoId(s.parqueadero_id) ===
+            resolveParqueaderoId(json.user?.parqueadero_id)
+        );
+        const normalizedUser =
+          hydrated.usuarios.find((u) => u.id === json.user?.id) || json.user;
+        return {
+          ok: true,
+          user: normalizedUser,
+          sedes: tenantSedes,
+          parqueaderoNombre: pk?.nombre,
+        };
+      } catch {
+        return {
+          ok: false,
+          error: 'No se pudo conectar con el servidor. Verifica tu conexión a internet.',
+        };
+      }
+    },
+    [db, persistToken]
+  );
+
+  const syncFromGas = useCallback(async (): Promise<{ ok: boolean; message: string }> => {
+    const tokenNow = authToken || localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+    if (!db.gasConfig.webAppUrl || !tokenNow) {
+      return { ok: false, message: 'Inicia sesión primero para sincronizar.' };
+    }
+    try {
+      setSyncStatus('SYNCING');
+      const json = await gasApiPost<{
+        ok?: boolean;
+        error?: string;
+        data?: Record<string, unknown[]>;
+      }>(db.gasConfig.webAppUrl, {
+        action: 'syncAll',
+        token: tokenNow,
+      });
+      if (!json.ok || !json.data) {
+        setSyncStatus('ERROR');
+        return { ok: false, message: json.error || 'No se pudo descargar datos de la nube.' };
+      }
+      const hydrated = hydrateFromGasData(json.data, db.gasConfig, db.backup_config);
+      setDb(hydrated);
+      setSyncStatus('OK');
+      return { ok: true, message: 'Datos actualizados desde la nube.' };
+    } catch {
+      setSyncStatus('ERROR');
+      return { ok: false, message: 'Error de conexión al sincronizar.' };
+    }
+  }, [authToken, db.gasConfig, db.backup_config]);
+
+  const logoutAuth = useCallback(() => {
+    persistToken('');
+    const clean = createSeedDatabase();
+    setDb(clean);
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }, [persistToken]);
 
   // Abrir turno para operador
   const openShift = useCallback(
@@ -871,27 +1401,55 @@ export function useParkingStore() {
     [db.gasConfig, pushToGas]
   );
 
-  // CRUD Empleados / Colaboradores (Admin por parqueadero)
+  // CRUD Empleados / Colaboradores (Admin por parqueadero — Usuario y Contraseña cifrada)
   const upsertEmployee = useCallback(
     (emp: UpsertEmployeeInput, parqueaderoId = DEFAULT_PARQUEADERO_ID): { ok: boolean; error?: string } => {
       if (!emp.nombre.trim()) return { ok: false, error: 'Ingresa el nombre del colaborador.' };
-      if (!/^\d{4}$/.test(emp.pin)) return { ok: false, error: 'El PIN debe ser de exactamente 4 dígitos numéricos.' };
+      const cleanUser = (emp.usuario || '').trim().toLowerCase();
+      if (cleanUser.length < 3 || /\s/.test(cleanUser)) {
+        return {
+          ok: false,
+          error: 'El usuario debe tener mínimo 3 caracteres y no contener espacios.',
+        };
+      }
+      const cleanPass = (emp.password || '').trim();
+      if (!emp.id && cleanPass.length < 6) {
+        return {
+          ok: false,
+          error: 'La contraseña inicial del colaborador debe tener mínimo 6 caracteres.',
+        };
+      }
+      if (emp.id && cleanPass && cleanPass.length < 6) {
+        return {
+          ok: false,
+          error: 'La nueva contraseña debe tener mínimo 6 caracteres.',
+        };
+      }
 
       const targetTenant = resolveParqueaderoId(parqueaderoId);
       const duplicate = db.usuarios.find(
         (u) =>
-          u.rol === 'OPERADOR' &&
-          resolveParqueaderoId(u.parqueadero_id) === targetTenant &&
-          u.pin === emp.pin &&
+          (u.usuario || u.usuario_admin || '').trim().toLowerCase() === cleanUser &&
           u.id !== emp.id
       );
       if (duplicate) {
-        return { ok: false, error: `El PIN ${emp.pin} ya está asignado a ${duplicate.nombre}.` };
+        return {
+          ok: false,
+          error: `El usuario "${cleanUser}" ya está asignado a ${duplicate.nombre}.`,
+        };
       }
+
+      const sedeDefault =
+        emp.sede_default_id ||
+        emp.restricciones_horario?.sede_principal_id ||
+        db.sedes.find((s) => resolveParqueaderoId(s.parqueadero_id) === targetTenant)?.id ||
+        '';
 
       const profileFields = {
         nombre: emp.nombre.trim(),
-        pin: emp.pin,
+        usuario: cleanUser,
+        usuario_admin: cleanUser,
+        sede_default_id: sedeDefault,
         activo: emp.activo,
         cedula: emp.cedula?.trim() || '',
         telefono: emp.telefono?.trim() || '',
@@ -919,7 +1477,12 @@ export function useParkingStore() {
             ...prev,
             usuarios: prev.usuarios.map((u) => (u.id === emp.id ? updatedUser : u)),
           }));
-          void pushToGas('usuarios', serializeUsuarioForGas(updatedUser), db.gasConfig);
+          void pushToGas(
+            'usuarios',
+            serializeUsuarioForGas(updatedUser),
+            db.gasConfig,
+            cleanPass ? { password: cleanPass } : undefined
+          );
         }
       } else {
         const nuevo: Usuario = {
@@ -931,11 +1494,13 @@ export function useParkingStore() {
           restricciones_horario: emp.restricciones_horario,
         };
         setDb((prev) => ({ ...prev, usuarios: [...prev.usuarios, nuevo] }));
-        void pushToGas('usuarios', serializeUsuarioForGas(nuevo), db.gasConfig);
+        void pushToGas('usuarios', serializeUsuarioForGas(nuevo), db.gasConfig, {
+          password: cleanPass,
+        });
       }
       return { ok: true };
     },
-    [db.usuarios, db.gasConfig, pushToGas]
+    [db.usuarios, db.sedes, db.gasConfig, pushToGas]
   );
 
   // Actualizar condiciones/restricciones de horario de un colaborador
@@ -1334,13 +1899,11 @@ export function useParkingStore() {
       if (adminUserClean.length < 3) {
         return { ok: false, error: 'El usuario administrador debe tener al menos 3 caracteres.' };
       }
-      if (input.admin_password.trim().length < 4) {
-        return { ok: false, error: 'La contraseña del administrador debe tener mínimo 4 caracteres.' };
+      if (input.admin_password.trim().length < 6) {
+        return { ok: false, error: 'La contraseña del administrador debe tener mínimo 6 caracteres.' };
       }
       const userTaken = db.usuarios.some(
-        (u) =>
-          (u.rol === 'ADMIN' || u.rol === 'SUPER_ADMIN') &&
-          (u.usuario_admin || '').trim().toLowerCase() === adminUserClean
+        (u) => (u.usuario || u.usuario_admin || '').trim().toLowerCase() === adminUserClean
       );
       if (userTaken) {
         return {
@@ -1383,8 +1946,8 @@ export function useParkingStore() {
         parqueadero_id: pkId,
         nombre: input.admin_nombre.trim() || `Admin ${nuevoPk.nombre}`,
         rol: 'ADMIN',
-        usuario_admin: input.admin_usuario.trim(),
-        password_admin: input.admin_password.trim(),
+        usuario: adminUserClean,
+        usuario_admin: adminUserClean,
         activo: true,
         creado_en: now.toISOString(),
       };
@@ -1435,7 +1998,9 @@ export function useParkingStore() {
       }));
 
       void pushToGas('parqueaderos', nuevoPk, db.gasConfig);
-      void pushToGas('usuarios', serializeUsuarioForGas(adminUser), db.gasConfig);
+      void pushToGas('usuarios', serializeUsuarioForGas(adminUser), db.gasConfig, {
+        password: input.admin_password.trim(),
+      });
       void pushToGas('sedes', sedeInicial, db.gasConfig);
       void pushToGas('pisos', primerPiso, db.gasConfig);
       void pushToGas('horarios_config', serializeHorarioForGas(horarioInicial), db.gasConfig);
@@ -1465,9 +2030,8 @@ export function useParkingStore() {
         }
         const collision = db.usuarios.some(
           (u) =>
-            (u.rol === 'ADMIN' || u.rol === 'SUPER_ADMIN') &&
             u.id !== existingAdmin?.id &&
-            (u.usuario_admin || '').trim().toLowerCase() === cleanUser
+            (u.usuario || u.usuario_admin || '').trim().toLowerCase() === cleanUser
         );
         if (collision) {
           return {
@@ -1497,24 +2061,31 @@ export function useParkingStore() {
       let updatedAdmin: Usuario | null = null;
       let createdAdmin: Usuario | null = null;
 
-      if (existingAdmin && (input.admin_usuario || input.admin_password || input.admin_nombre)) {
+      const cleanNewAdminPass = (input.admin_password || '').trim();
+      if (existingAdmin && (input.admin_usuario || cleanNewAdminPass || input.admin_nombre)) {
+        const nextUser = (
+          input.admin_usuario ||
+          existingAdmin.usuario ||
+          existingAdmin.usuario_admin ||
+          ''
+        )
+          .trim()
+          .toLowerCase();
         updatedAdmin = {
           ...existingAdmin,
           nombre: input.admin_nombre?.trim() || existingAdmin.nombre,
-          usuario_admin: input.admin_usuario?.trim() || existingAdmin.usuario_admin,
-          password_admin:
-            input.admin_password && input.admin_password.trim().length >= 4
-              ? input.admin_password.trim()
-              : existingAdmin.password_admin,
+          usuario: nextUser,
+          usuario_admin: nextUser,
         };
-      } else if (!existingAdmin && input.admin_usuario && input.admin_password) {
+      } else if (!existingAdmin && input.admin_usuario && cleanNewAdminPass) {
+        const nextUser = input.admin_usuario.trim().toLowerCase();
         createdAdmin = {
           id: generateId('usr-adm'),
           parqueadero_id: input.id,
           nombre: input.admin_nombre?.trim() || `Admin ${updatedPk.nombre}`,
           rol: 'ADMIN',
-          usuario_admin: input.admin_usuario.trim(),
-          password_admin: input.admin_password.trim(),
+          usuario: nextUser,
+          usuario_admin: nextUser,
           activo: true,
           creado_en: new Date().toISOString(),
         };
@@ -1532,9 +2103,16 @@ export function useParkingStore() {
 
       void pushToGas('parqueaderos', updatedPk, db.gasConfig);
       if (updatedAdmin) {
-        void pushToGas('usuarios', serializeUsuarioForGas(updatedAdmin), db.gasConfig);
+        void pushToGas(
+          'usuarios',
+          serializeUsuarioForGas(updatedAdmin),
+          db.gasConfig,
+          cleanNewAdminPass.length >= 6 ? { password: cleanNewAdminPass } : undefined
+        );
       } else if (createdAdmin) {
-        void pushToGas('usuarios', serializeUsuarioForGas(createdAdmin), db.gasConfig);
+        void pushToGas('usuarios', serializeUsuarioForGas(createdAdmin), db.gasConfig, {
+          password: cleanNewAdminPass,
+        });
       }
 
       return { ok: true };
@@ -1602,40 +2180,53 @@ export function useParkingStore() {
   );
 
   const updateMasterCredentials = useCallback(
-    (usuarioAdmin: string, passwordAdmin: string): { ok: boolean; error?: string } => {
-      const cleanUser = usuarioAdmin.trim();
+    async (
+      usuarioAdmin: string,
+      passwordAdmin: string
+    ): Promise<{ ok: boolean; error?: string }> => {
+      const cleanUser = usuarioAdmin.trim().toLowerCase();
       const cleanPass = passwordAdmin.trim();
       if (cleanUser.length < 3) {
         return { ok: false, error: 'El usuario maestro debe tener mínimo 3 caracteres.' };
       }
-      if (cleanPass.length < 4) {
-        return { ok: false, error: 'La contraseña maestra debe tener mínimo 4 caracteres.' };
+      if (cleanPass && cleanPass.length < 8) {
+        return { ok: false, error: 'La contraseña maestra debe tener mínimo 8 caracteres.' };
       }
-      const master = db.usuarios.find((u) => u.rol === 'SUPER_ADMIN');
-      if (!master) return { ok: false, error: 'Usuario maestro no encontrado.' };
-
-      const collision = db.usuarios.some(
-        (u) =>
-          u.id !== master.id &&
-          (u.usuario_admin || '').trim().toLowerCase() === cleanUser.toLowerCase()
-      );
-      if (collision) {
-        return { ok: false, error: 'Ese nombre de usuario ya está siendo usado.' };
+      const tokenNow = authToken || localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+      try {
+        const json = await gasApiPost<{
+          ok?: boolean;
+          error?: string;
+          token?: string;
+          user?: Usuario;
+        }>(db.gasConfig.webAppUrl, {
+          action: 'updateMasterCredentials',
+          token: tokenNow,
+          username: cleanUser,
+          password: cleanPass,
+        });
+        if (!json.ok) {
+          return { ok: false, error: json.error || 'No se pudieron actualizar las credenciales.' };
+        }
+        if (json.token) persistToken(json.token);
+        const master = db.usuarios.find((u) => u.rol === 'SUPER_ADMIN');
+        if (master) {
+          const updated: Usuario = {
+            ...master,
+            usuario: cleanUser,
+            usuario_admin: cleanUser,
+          };
+          setDb((prev) => ({
+            ...prev,
+            usuarios: prev.usuarios.map((u) => (u.id === master.id ? updated : u)),
+          }));
+        }
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Error de conexión al actualizar credenciales.' };
       }
-
-      const updated: Usuario = {
-        ...master,
-        usuario_admin: cleanUser,
-        password_admin: cleanPass,
-      };
-      setDb((prev) => ({
-        ...prev,
-        usuarios: prev.usuarios.map((u) => (u.id === master.id ? updated : u)),
-      }));
-      void pushToGas('usuarios', serializeUsuarioForGas(updated), db.gasConfig);
-      return { ok: true };
     },
-    [db.usuarios, db.gasConfig, pushToGas]
+    [authToken, db.gasConfig.webAppUrl, db.usuarios, persistToken]
   );
 
   const updateBackupConfig = useCallback((partial: Partial<BackupConfig>) => {
@@ -1666,14 +2257,17 @@ export function useParkingStore() {
     if (!db.gasConfig.webAppUrl) {
       return { ok: false, message: 'Configura primero la URL de la Web App de Google Apps Script.' };
     }
+    const tokenNow = authToken || localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+    if (!tokenNow) {
+      return { ok: false, message: 'Debes iniciar sesión para sincronizar con la nube.' };
+    }
     try {
       setSyncStatus('SYNCING');
-      await fetch(db.gasConfig.webAppUrl, {
-        method: 'POST',
-        mode: 'no-cors',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const json = await gasApiPost<{ ok?: boolean; message?: string; error?: string }>(
+        db.gasConfig.webAppUrl,
+        {
           action: 'bulkSync',
+          token: tokenNow,
           data: {
             parqueaderos: db.parqueaderos,
             pagos_parqueaderos: db.pagos_parqueaderos,
@@ -1690,14 +2284,18 @@ export function useParkingStore() {
             tarifas_vehiculos: db.tarifas_vehiculos.map(serializeTariffForGas),
             backups_log: db.backups_log,
           },
-        }),
-      });
+        }
+      );
+      if (!json.ok) {
+        setSyncStatus('ERROR');
+        return { ok: false, message: json.error || 'Error al sincronizar con Google Sheets.' };
+      }
       setDb((prev) => ({
         ...prev,
         gasConfig: { ...prev.gasConfig, lastSyncAt: new Date().toISOString() },
       }));
       setSyncStatus('OK');
-      return { ok: true, message: 'Datos enviados a Google Sheets correctamente.' };
+      return { ok: true, message: json.message || 'Datos sincronizados con Google Sheets.' };
     } catch (err) {
       setSyncStatus('ERROR');
       return {
@@ -1705,7 +2303,7 @@ export function useParkingStore() {
         message: err instanceof Error ? err.message : 'Error al sincronizar con Google Sheets.',
       };
     }
-  }, [db]);
+  }, [authToken, db]);
 
   const fetchGasBackupStatus = useCallback(async (): Promise<{
     ok: boolean;
@@ -1713,11 +2311,14 @@ export function useParkingStore() {
     triggerInstalled?: boolean;
     folderUrl?: string | null;
   }> => {
-    if (!db.gasConfig.webAppUrl) {
-      return { ok: false, message: 'No hay URL de Apps Script configurada.' };
+    const tokenNow = authToken || localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+    if (!db.gasConfig.webAppUrl || !tokenNow) {
+      return { ok: false, message: 'No hay sesión activa para consultar backups.' };
     }
     try {
-      const res = await fetch(`${db.gasConfig.webAppUrl}?action=backupStatus`);
+      const res = await fetch(
+        `${db.gasConfig.webAppUrl}?action=backupStatus&token=${encodeURIComponent(tokenNow)}`
+      );
       const json = (await res.json()) as {
         ok?: boolean;
         error?: string;
@@ -1787,17 +2388,20 @@ export function useParkingStore() {
         };
       }
       try {
-        const res = await fetch(
-          `${db.gasConfig.webAppUrl}?action=setupDailyBackup&hora=${hora}&retencion=${retencion}`
-        );
-        const json = (await res.json()) as {
+        const tokenNow = authToken || localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+        const json = await gasApiPost<{
           ok?: boolean;
           message?: string;
           error?: string;
           needsAuthorization?: boolean;
           authUrl?: string;
           folderUrl?: string | null;
-        };
+        }>(db.gasConfig.webAppUrl, {
+          action: 'setupDailyBackup',
+          token: tokenNow,
+          hora,
+          retencion,
+        });
         if (json.ok) {
           updateBackupConfig({
             activo: true,
@@ -1841,8 +2445,11 @@ export function useParkingStore() {
       return { ok: true, message: 'Backup automático desactivado localmente.' };
     }
     try {
-      const res = await fetch(`${db.gasConfig.webAppUrl}?action=disableDailyBackup`);
-      const json = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+      const tokenNow = authToken || localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+      const json = await gasApiPost<{ ok?: boolean; message?: string; error?: string }>(
+        db.gasConfig.webAppUrl,
+        { action: 'disableDailyBackup', token: tokenNow }
+      );
       return {
         ok: Boolean(json.ok),
         message: json.message || json.error || 'Backup diario desactivado.',
@@ -1862,13 +2469,13 @@ export function useParkingStore() {
     }
     try {
       await bulkSyncToGas();
-      const res = await fetch(`${db.gasConfig.webAppUrl}?action=runBackup`);
-      const json = (await res.json()) as {
+      const tokenNow = authToken || localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+      const json = await gasApiPost<{
         ok?: boolean;
         error?: string;
         folderUrl?: string | null;
         entry?: BackupLogEntry;
-      };
+      }>(db.gasConfig.webAppUrl, { action: 'runBackup', token: tokenNow });
       if (!json.ok || !json.entry) {
         return { ok: false, message: json.error || 'No se pudo ejecutar el backup en Google Drive.' };
       }
@@ -1993,7 +2600,13 @@ export function useParkingStore() {
 
   return {
     db,
+    authToken,
     syncStatus,
+    checkAuthStatus,
+    setupMaster,
+    loginWithGas,
+    syncFromGas,
+    logoutAuth,
     openShift,
     registerEntry,
     registerExit,
